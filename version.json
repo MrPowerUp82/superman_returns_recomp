@@ -1,0 +1,20 @@
+{
+  "version": "2026.11.28-e0994a34",
+  "commit": "e0994a34",
+  "built": "2026-11-28T13:55:32.8192727Z",
+  "xex_sha256": "c8f243acd99de9a91f5ae4f409721c0e954e3d5eb96861419d3da07b8106db2b",
+  "zip_parts": [
+    {
+      "name": "superman_returns_win64.4d1ffc3f2542a19e.part001",
+      "size": 83886080,
+      "sha256": "4ae42d9e778d630e31f2fcdc3e0dcb6a081d1053e88eef4105da87bd085634c4"
+    },
+    {
+      "name": "superman_returns_win64.4d1ffc3f2542a19e.part002",
+      "size": 56531419,
+      "sha256": "492a4689fe980072f3fb79b51058b3b5fb667ff20bb555119b1fa9e30d8b51f5"
+    }
+  ],
+  "zip_size": 140417499,
+  "zip_sha256": "4d1ffc3f2542a19eb91bc72551e38ddd1b3a499c0dd8fcd40300f24e6cef06f7"
+}
