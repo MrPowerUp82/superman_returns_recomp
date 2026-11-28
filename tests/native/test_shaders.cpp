@@ -6,9 +6,34 @@
 #include <vector>
 
 #include "shader_container.h"
+#include "shader_dxr.h"
 #include "vertex_signature.h"
 #include "shader_pack.h"
 #include "test_main.h"
+
+SR_TEST(dxil_inline_ray_query_is_rejected_only_without_dxr_support) {
+  using superman_returns::native::DxilUsableOnDevice;
+  constexpr uint32_t raytracing_tier_1_1 = 0x00100000;
+  std::vector<uint8_t> dxil(52);
+  auto put = [&](size_t offset, uint32_t value) {
+    std::memcpy(dxil.data() + offset, &value, sizeof(value));
+  };
+  std::memcpy(dxil.data(), "DXBC", 4);
+  put(24, uint32_t(dxil.size()));
+  put(28, 1);
+  put(32, 36);
+  std::memcpy(dxil.data() + 36, "SFI0", 4);
+  put(40, 8);
+  put(44, raytracing_tier_1_1);
+  SR_CHECK(!DxilUsableOnDevice(dxil, false));
+  SR_CHECK(DxilUsableOnDevice(dxil, true));
+  put(44, 0);
+  SR_CHECK(DxilUsableOnDevice(dxil, false));
+  put(32, UINT32_MAX);
+  SR_CHECK(!DxilUsableOnDevice(dxil, false));
+  dxil.resize(32);
+  SR_CHECK(!DxilUsableOnDevice(dxil, false));
+}
 
 SR_TEST(post_vertex_world_contract_requires_actual_float_xyz_output_signature) {
   using superman_returns::native::VertexShaderHasFloat3Output;

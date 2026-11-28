@@ -331,11 +331,41 @@ bool Renderer::RtBuildCityTlas(const float anchor[3]) {
   materials.clear();
   descs.reserve(rt_city_instances_.size() + 1);
   materials.reserve(rt_city_instances_.size() + 1);
+  const bool alpha_test = REXCVAR_GET(sr_rt_alpha_test) && !ab_all;
+  const auto live = [this](uint32_t tex, uint32_t gen) {
+    return tex != kRtNoAlbedo && SrvGeneration(tex & 0x7FFFu) == gen;
+  };
+  const auto material_for = [&](const RtInstance& instance, const RtMesh& mesh) -> const RtMaterial* {
+    const auto usable = [&](const RtMaterial& material) {
+      return live(material.albedo, material.albedo_gen) || live(material.mask, material.mask_gen);
+    };
+    if (usable(instance.material)) return &instance.material;
+    return usable(mesh.material) ? &mesh.material : nullptr;
+  };
+  const auto visible_mesh = [&](const RtInstance& instance) -> const RtMesh* {
+    if ((instance.source & excluded) || expired(instance)) return nullptr;
+    // A/B: hide full-scene geometry and, with a shader list, shadow-pass copies.
+    if (ab_swap && ((instance.source & 8) || ((instance.source & 2) && !ab_all)) &&
+        RtAbHidesVs(instance.vs)) return nullptr;
+    const float* transform = instance.transform;
+    const float dx = transform[3] - anchor[0], dy = transform[7] - anchor[1], dz = transform[11] - anchor[2];
+    if (dx * dx + dy * dy + dz * dz > radius2) return nullptr;
+    const auto mesh = rt_meshes_.find(instance.mesh);
+    return mesh != rt_meshes_.end() && mesh->second.blas ? &mesh->second : nullptr;
+  };
   std::unordered_set<uint64_t> alpha_xforms;
-  if ((REXCVAR_GET(sr_rt_alpha_test) && !ab_all)) {
+  constexpr size_t kMaxCityInstances = 31744;  // leave room for character materials
+  if (alpha_test && rt_city_instances_.size() <= kMaxCityInstances) {
     for (const auto& [key, instance] : rt_city_instances_) {
-      const RtMaterial& m = instance.material;
-      if (!(instance.source & 2) && m.alpha_ref >= 0.0f && m.albedo != kRtNoAlbedo && m.uv_interp >= 0)
+      if ((instance.source & 2) || !(instance.material.alpha_ref >= 0.0f) ||
+          !live(instance.material.albedo, instance.material.albedo_gen)) continue;
+      const RtMesh* mesh = visible_mesh(instance);
+      if (!mesh) continue;
+      const RtMaterial& material = instance.material;
+      // Drop a simplified caster only when its detailed alpha-tested draw
+      // can actually enter the TLAS, with a valid alpha texture and UVs.
+      if (!live(material.mask, material.mask_gen) && material.uv_interp >= 0 &&
+          material.uv_interp == mesh->uv_interp && mesh->uv_base != 0xFFFFFFFFu)
         alpha_xforms.insert(instance.xform);
     }
   }
@@ -344,26 +374,13 @@ bool Renderer::RtBuildCityTlas(const float anchor[3]) {
       ++hulls_skipped;
       continue;
     }
-    if ((instance.source & excluded) || expired(instance)) continue;
-    // A/B: the full-scene geometry, or (with a shader list) also the shadow pass's copies.
-    if (ab_swap && ((instance.source & 8) || ((instance.source & 2) && !ab_all)) && RtAbHidesVs(instance.vs)) continue;  // A/B: as before the full scene
-    auto mesh = rt_meshes_.find(instance.mesh);
-    if (mesh == rt_meshes_.end() || !mesh->second.blas) continue;
-    const float* t = instance.transform;
-    const float dx = t[3] - anchor[0], dy = t[7] - anchor[1], dz = t[11] - anchor[2];
-    if (dx * dx + dy * dy + dz * dz > radius2) continue;
+    const RtMesh* mesh = visible_mesh(instance);
+    if (!mesh) continue;
     D3D12_RAYTRACING_INSTANCE_DESC d{};
-    std::memcpy(d.Transform, t, sizeof(d.Transform));
+    std::memcpy(d.Transform, instance.transform, sizeof(d.Transform));
     // The colour texture while its SRV is still the same texture.
     Material mat = kNone;
-    auto live = [this](uint32_t tex, uint32_t gen) {
-      return tex != kRtNoAlbedo && SrvGeneration(tex & 0x7FFFu) == gen;
-    };
-    auto usable = [&](const RtMaterial& m) {
-      return live(m.albedo, m.albedo_gen) || live(m.mask, m.mask_gen);
-    };
-    const RtMaterial* src = usable(instance.material) ? &instance.material
-                            : usable(mesh->second.material) ? &mesh->second.material : nullptr;
+    const RtMaterial* src = material_for(instance, *mesh);
     if (src) {
       mat.texture = live(src->albedo, src->albedo_gen) ? src->albedo : kRtNoAlbedo;
       mat.comps_sampler = src->uv_comps | (src->sampler << 8);
@@ -375,7 +392,7 @@ bool Renderer::RtBuildCityTlas(const float anchor[3]) {
         mat.tint_flags |= 1u << 9;  // tint blend
         std::memcpy(mat.tints, src->tints, sizeof(mat.tints));
         if ((src->tint_flags >> 10) & 1) {
-          if (src->palette_interp == mesh->second.palette_interp && src->palette >= 0) {
+          if (src->palette_interp == mesh->palette_interp && src->palette >= 0) {
             std::memcpy(mat.a_tint, src->a_tint, sizeof(mat.a_tint));
             mat.palette = uint32_t(src->palette) | (src->palette_comp << 8);
             mat.palette_scale = src->palette_scale;
@@ -384,8 +401,8 @@ bool Renderer::RtBuildCityTlas(const float anchor[3]) {
           }
         }
       }
-      if (src->uv_interp >= 0 && src->uv_interp == mesh->second.uv_interp) {
-        mat.uv_base = mesh->second.uv_base;
+      if (src->uv_interp >= 0 && src->uv_interp == mesh->uv_interp) {
+        mat.uv_base = mesh->uv_base;
         std::memcpy(mat.uv, src->uv, sizeof(mat.uv));
       }
     }
@@ -395,17 +412,17 @@ bool Renderer::RtBuildCityTlas(const float anchor[3]) {
     d.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
     // Alpha test (flag bit 12, threshold in byte 124): the rays look at the
     // colour texture's alpha at the hit (non-opaque candidates).
-    if (src && src->alpha_ref >= 0.0f && mat.texture != kRtNoAlbedo && mat.uv_base != 0xFFFFFFFFu &&
-        !((mat.tint_flags >> 9) & 1) && (REXCVAR_GET(sr_rt_alpha_test) && !ab_all)) {
+    if (alpha_test && src && src->alpha_ref >= 0.0f && mat.texture != kRtNoAlbedo &&
+        mat.uv_base != 0xFFFFFFFFu && !((mat.tint_flags >> 9) & 1)) {
       mat.tint_flags |= 1u << 12;
       mat.a_tint[3] = src->alpha_ref;
       d.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
       ++alpha_instances;
     }
     materials.push_back(mat);
-    d.AccelerationStructure = mesh->second.blas->GetGPUVirtualAddress();
+    d.AccelerationStructure = mesh->blas->GetGPUVirtualAddress();
     descs.push_back(d);
-    if (descs.size() >= 31744) break;  // room for the character draws' materials
+    if (descs.size() >= kMaxCityInstances) break;
   }
   city_descs = descs.size();
   city_materials = materials.size();

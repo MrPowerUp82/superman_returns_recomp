@@ -2,14 +2,22 @@
 #include "graphics_options_runtime.h"
 #include "graphics_settings.h"
 #include "native_graphics_apt_recipe.h"
+#include "texture_mods/texture_mods_runtime.h"
 #include <rex/ppc/context.h>
 REX_EXTERN(sub_826C3328);
 REX_EXTERN(sub_826815A0);
 REX_EXTERN(sub_8269C538);
 REX_EXTERN(sub_82698550);
+REX_EXTERN(sub_82686910);
+REX_EXTERN(sub_826C7D00);
+REX_EXTERN(sub_826A29A0);
+REX_EXTERN(__imp__sub_822AF3E8);
+REX_EXTERN(__imp__sub_82697398);
 #include <rex/runtime.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/function_dispatcher.h>
+#include <rex/hook.h>
 #include <rex/filesystem/vfs.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/host_path_entry.h>
@@ -26,6 +34,8 @@ REX_EXTERN(sub_82698550);
 #include <windows.h>
 namespace {
 std::atomic<bool> ready{false};
+bool costumes_ready = false;
+std::atomic<bool> costumes_opened{false};
 uint32_t text_scratch=0;
 std::recursive_mutex callbacks;
 using rex::filesystem::Entry;
@@ -49,14 +59,19 @@ class AptForwardEntry final : public rex::filesystem::Entry {
 class AptDataDevice final : public rex::filesystem::HostPathDevice {
   rex::filesystem::Entry* original_;
   std::filesystem::path ui_;
+  std::filesystem::path text_;
   std::unique_ptr<AptForwardEntry> root_;
   std::unique_ptr<AptForwardEntry> Clone(Entry* source,Entry* parent) {
     auto entry=std::make_unique<AptForwardEntry>(this,parent,source);
     for(const auto& child:source->children()) {
-      if(source==original_ && _stricmp(child->name().c_str(),"ui.AST")==0) {
+      const std::filesystem::path* override = nullptr;
+      if (source == original_ && _stricmp(child->name().c_str(), "ui.AST") == 0) override = &ui_;
+      if (source == original_ && !text_.empty() && _stricmp(child->name().c_str(), "text.AST") == 0) override = &text_;
+      if (override) {
         rex::filesystem::FileInfo info;
-        if(!rex::filesystem::GetInfo(ui_,&info))return {};
-        auto* replacement=rex::filesystem::HostPathEntry::Create(this,entry.get(),ui_,info);
+        if(!rex::filesystem::GetInfo(*override,&info))return {};
+        info.name = child->name();
+        auto* replacement=rex::filesystem::HostPathEntry::Create(this,entry.get(),*override,info);
         if(!replacement)return {};
         entry->Add(std::unique_ptr<Entry>(replacement));
       } else {
@@ -67,12 +82,79 @@ class AptDataDevice final : public rex::filesystem::HostPathDevice {
     return entry;
   }
  public:
-  AptDataDevice(Entry* original,const std::filesystem::path& ui)
-      :HostPathDevice("\\Device\\SrNativeGraphicsUi",ui.parent_path(),true),original_(original),ui_(ui) {}
+  AptDataDevice(Entry* original,const std::filesystem::path& ui,const std::filesystem::path& text)
+      :HostPathDevice("\\Device\\SrNativeGraphicsUi",ui.parent_path(),true),original_(original),ui_(ui),text_(text) {}
   bool Initialize() override {root_=Clone(original_,nullptr);return bool(root_);}
   Entry* ResolvePath(std::string_view path) override {return root_?root_->ResolvePath(path):nullptr;}
   void Dump(rex::string::StringBuffer* out) override {if(root_)root_->Dump(out,0);}
 };
+
+bool IsAptArchive(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  std::array<char, 4> signature{};
+  return input.read(signature.data(), signature.size()) && signature == std::array{'B', 'G', 'F', 'A'};
+}
+
+int32_t CostumeArgument(PPCContext& ctx, uint8_t* base, uint32_t index) {
+  ctx.r3.u64 = index;
+  sub_826C3328(ctx, base);
+  if (!ctx.r3.u32) return -1;
+  sub_826815A0(ctx, base);
+  return ctx.r3.s32;
+}
+
+namespace costumes = superman_returns::graphics::texture_mods;
+
+void GetCustomCostume(PPCContext& ctx, uint8_t* base) {
+  ctx.r3.u64 = uint32_t(costumes::CustomCostume());
+  sub_82698550(ctx, base);
+}
+
+void SetCustomCostume(PPCContext& ctx, uint8_t* base) {
+  costumes::SetCustomCostume(CostumeArgument(ctx, base, 0));
+  sub_82686910(ctx, base);
+}
+
+void CostumeNameChar(PPCContext& ctx, uint8_t* base) {
+  costumes_opened.store(true, std::memory_order_relaxed);
+  const int id = CostumeArgument(ctx, base, 0);
+  const auto name = id >= 0 ? costumes::CustomCostumeName(id / 32) : std::string{};
+  const auto index = size_t(id % 32);
+  ctx.r3.u64 = index < name.size() ? uint8_t(name[index]) : 0;
+  sub_82698550(ctx, base);
+}
+
+void GetCostumeCape(PPCContext& ctx, uint8_t* base) {
+  ctx.r3.u64 = costumes::CostumeCapeShown(CostumeArgument(ctx, base, 0));
+  sub_82698550(ctx, base);
+}
+
+void SetCostumeCape(PPCContext& ctx, uint8_t* base) {
+  const int slot = CostumeArgument(ctx, base, 0);
+  const int shown = CostumeArgument(ctx, base, 1);
+  if (shown == 0 || shown == 1) costumes::SetCostumeCapeShown(slot, shown == 1);
+  sub_82686910(ctx, base);
+}
+
+uint32_t ReadAptWord(const uint8_t* base, uint32_t address) {
+  if (address < 0x1000 || address > UINT32_MAX - 3) return 0;
+  __try {
+    return _byteswap_ulong(*reinterpret_cast<const volatile uint32_t*>(base + address));
+  } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                : EXCEPTION_CONTINUE_SEARCH) {
+    return 0;
+  }
+}
+
+bool ClearAptWord(uint8_t* base, uint32_t address) {
+  __try {
+    *reinterpret_cast<volatile uint32_t*>(base + address) = 0;
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
 }
 bool superman_returns::graphics::NativeAptMenuReady(){return ready.load(std::memory_order_acquire);}
 void superman_returns::graphics::InstallNativeAptMenu(rex::Runtime& runtime) {
@@ -99,16 +181,83 @@ void superman_returns::graphics::InstallNativeAptMenu(rex::Runtime& runtime) {
     if(!MoveFileExW(pending.c_str(),output.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return;
   }
   auto* original_data=fs->ResolvePath("d:\\DATA");if(!original_data)return;
-  auto device=std::make_unique<AptDataDevice>(original_data,output);
+  auto ui = output;
+  std::filesystem::path text;
+  const auto game_data = entry->host_path().parent_path();
+  const auto ui_costumes = game_data / "ui_costumes.AST";
+  const auto text_costumes = game_data / "text_costumes.AST";
+  if (IsAptArchive(ui_costumes) && IsAptArchive(text_costumes)) {
+    ui = ui_costumes;
+    text = text_costumes;
+  }
+  auto device=std::make_unique<AptDataDevice>(original_data,ui,text);
   if(!device->Initialize() || !fs->RegisterDevice(std::move(device)))return;
   // Resolve d:/game: first, then DATA. OpenFile's parent lookup now uses our tree.
   text_scratch=runtime.memory()->SystemHeapAlloc(4096);if(!text_scratch)return;
   constexpr char mount[]="\\Device\\Harddisk0\\Partition1\\DATA";
   if(!fs->RegisterSymbolicLink(mount,"\\Device\\SrNativeGraphicsUi"))return;
   auto* actual=dynamic_cast<rex::filesystem::HostPathEntry*>(fs->ResolvePath("d:\\DATA\\ui.AST"));
-  if(!actual || actual->host_path()!=output) {fs->UnregisterSymbolicLink(mount);return;}
+  if(!actual || actual->host_path()!=ui) {fs->UnregisterSymbolicLink(mount);return;}
+  costumes_ready = !text.empty();
+  if (costumes_ready) costumes::RestoreCustomCostume();
   ready.store(true,std::memory_order_release);
-  REXLOG_INFO("native APT menu: installed original Pause/Toggle assets, ui_override={} source_unchanged=true overlay=false",output.string());
+  REXLOG_INFO("native APT menu: installed original Pause/Toggle assets, ui_override={} source_unchanged=true overlay=false costumes={}",ui.string(),costumes_ready);
+}
+
+REX_HOOK_RAW(sub_822AF3E8) {
+  const uint32_t adapter = ctx.r3.u32;
+  __imp__sub_822AF3E8(ctx, base);
+  if (!superman_returns::graphics::NativeAptMenuReady() || !costumes_ready) return;
+  const auto original_result = ctx.r3;
+  auto* dispatcher = REX_KERNEL_STATE()->function_dispatcher();
+  struct Binding { const char* name; PPCFunc* host; uint32_t code = 0; uint32_t guest_name = 0; };
+  static Binding bindings[] = {
+      {"GetCustomCostume", GetCustomCostume}, {"SetCustomCostume", SetCustomCostume},
+      {"CostumeNameChar", CostumeNameChar}, {"GetCostumeCape", GetCostumeCape}, {"SetCostumeCape", SetCostumeCape},
+  };
+  for (auto& binding : bindings) {
+    if (!binding.code) binding.code = dispatcher->AllocateThunk(binding.host, 0);
+    if (!binding.code) continue;
+    if (!binding.guest_name) {
+      const auto size = std::strlen(binding.name) + 1;
+      binding.guest_name = REX_KERNEL_MEMORY()->SystemHeapAlloc(uint32_t(size), 4);
+      if (!binding.guest_name) continue;
+      std::memcpy(base + binding.guest_name, binding.name, size);
+    }
+    ctx.r3.u64 = binding.code;
+    sub_826C7D00(ctx, base);
+    ctx.r5 = ctx.r3;
+    ctx.r3.u64 = adapter;
+    ctx.r4.u64 = binding.guest_name;
+    sub_826A29A0(ctx, base);
+  }
+  ctx.r3 = original_result;
+}
+
+REX_HOOK_RAW(sub_82697398) {
+  // The Fortress can release an Apt timer event after its member's storage has
+  // been reused. The title already skips empty entries in its release loop.
+  if (costumes_opened.load(std::memory_order_relaxed) && ctx.r3.u32 <= UINT32_MAX - 7) {
+    const uint32_t table = ctx.r3.u32;
+    const uint32_t count = ReadAptWord(base, table);
+    const uint32_t entries = ReadAptWord(base, table + 4);
+    if (count <= 4096 && entries >= 0x1000 && uint64_t(entries) + count * 8 <= UINT32_MAX) {
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = entries + i * 8 + 4;
+        const uint32_t value = ReadAptWord(base, slot);
+        if (!value) continue;
+        const uint32_t vtable = ReadAptWord(base, value);
+        const uint32_t release = vtable <= UINT32_MAX - 7 ? ReadAptWord(base, vtable + 4) : 0;
+        if (release >= 0x82000000 && release < 0x82A00000) continue;
+        if (ClearAptWord(base, slot)) {
+          static std::atomic<unsigned> reported{0};
+          if (reported.fetch_add(1, std::memory_order_relaxed) < 20)
+            REXLOG_WARN("native costume menu: skipped invalid Apt member release at {:08X}", slot);
+        }
+      }
+    }
+  }
+  __imp__sub_82697398(ctx, base);
 }
 
 // Manifest midasm, at PauseGame entry before its prologue. Exactly three tagged

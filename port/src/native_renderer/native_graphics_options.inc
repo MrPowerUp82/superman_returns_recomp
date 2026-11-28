@@ -134,9 +134,10 @@ void Renderer::AppendGraphicsHostReport(graphics::GraphicsBackendReport& report)
   }
   report.features[5].reason="Changing graphics API requires restart";
   report.applied[8]=fxaa_ && fxaa_scene_applied_ ? 1 : 0;
-  if(graphics_dlss_mode_>0) {
-    report.features[8].reason="Temporal AA owns antialiasing while DLSS is requested";
+  if(graphics_dlss_mode_>0)
     report.features[9].reason="DLSS motion inputs require single-sample surfaces";
+  if(DlssMode()) {
+    report.features[8].reason="Temporal AA owns antialiasing while DLSS is active";
     report.applied[8]=0;
   }
   if(graphics_frame_request_.requested[0] || graphics_frame_request_.requested[3])

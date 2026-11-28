@@ -28,11 +28,17 @@ bool EndsWithNoCase(const std::wstring& text, const wchar_t* suffix) {
   return true;
 }
 
-// <16 hex>.png, <16 hex>.color.png or <16 hex>.alpha.png (any case). Compared
+bool NameMatches(const std::filesystem::path& path, const wchar_t* name) {
+  const auto filename = path.filename().wstring();
+  return filename.size() == std::char_traits<wchar_t>::length(name) && EndsWithNoCase(filename, name);
+}
+
+// <16 hex>.png, <16 hex>.color.png/.rgb.png or <16 hex>.alpha.png. Compared
 // on the wide name: a name the ANSI code page cannot hold must not throw.
 bool ParseName(const std::filesystem::path& file, uint64_t& key, FileKind& kind) {
   std::wstring name = file.filename().wstring();
   if (EndsWithNoCase(name, L".color.png")) kind = FileKind::kColor, name.resize(name.size() - 10);
+  else if (EndsWithNoCase(name, L".rgb.png")) kind = FileKind::kColor, name.resize(name.size() - 8);
   else if (EndsWithNoCase(name, L".alpha.png")) kind = FileKind::kAlpha, name.resize(name.size() - 10);
   else if (EndsWithNoCase(name, L".png")) kind = FileKind::kFull, name.resize(name.size() - 4);
   else return false;
@@ -152,9 +158,27 @@ TextureMods::TextureMods(ModConfig config) : config_(std::move(config)) {
       config_.replace_dir, std::filesystem::directory_options::skip_permission_denied, error),
       end;
   for (; !error && it != end; it.increment(error)) {
+    if (config_.exclude_costume_slots && it.depth() == 1 && it->is_directory(error) &&
+        NameMatches(it->path().parent_path(), L"suits") &&
+        (NameMatches(it->path(), L"slot4") || NameMatches(it->path(), L"slot5") || NameMatches(it->path(), L"slot6"))) {
+      it.disable_recursion_pending();
+      continue;
+    }
     uint64_t key = 0;
     FileKind kind;
-    if (it->is_regular_file(error) && ParseName(it->path(), key, kind)) found.emplace_back(it->path(), key, kind);
+    if (!it->is_regular_file(error)) continue;
+    if (ParseName(it->path(), key, kind)) {
+      found.emplace_back(it->path(), key, kind);
+    } else if (config_.costume_slot) {
+      if (NameMatches(it->path(), L"body.png"))
+        found.emplace_back(it->path(), 0xD25F525A7A0BBE06ull, FileKind::kFull);
+      if (NameMatches(it->path(), L"briefs_boots.png"))
+        found.emplace_back(it->path(), 0x7D58BD0FC5DA272Eull, FileKind::kFull);
+      if (NameMatches(it->path(), L"body_normal.png"))
+        found.emplace_back(it->path(), 0xF85175BDDD7D50AAull, FileKind::kFull);
+      if (NameMatches(it->path(), L"briefs_boots_normal.png"))
+        found.emplace_back(it->path(), 0xAB2A145BE8A0C636ull, FileKind::kFull);
+    }
   }
   // Sorted, so the same file wins every run when two folders carry one key.
   std::sort(found.begin(), found.end(),
@@ -331,10 +355,10 @@ TextureMods::Replaced TextureMods::Replacement(uint64_t key, const Files& files,
   return replacements_.try_emplace(key, std::move(result)).first->second;
 }
 
-bool TextureMods::Apply(guest::LinearTexture& texture) {
+bool TextureMods::Apply(guest::LinearTexture& texture, std::optional<uint64_t> known_key) {
   if (!Active() || !Plain2D(texture)) return false;
   hashes_.fetch_add(1, std::memory_order_relaxed);
-  const uint64_t key = TextureKey(texture);
+  const uint64_t key = known_key ? *known_key : TextureKey(texture);
   if (observer_) observer_(key);
   if (!config_.dump_dir.empty()) Dump(key, texture);
   if (Tagged(key)) {

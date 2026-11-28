@@ -7,6 +7,35 @@
 #include "../../port/src/native_renderer/packet_sink_policy.h"
 #include "../../port/src/graphics/pipeline_creation_audit.h"
 #include "test_main.h"
+#include <algorithm>
+#include <stdexcept>
+
+SR_TEST(work_batch_appends_guest_bytes_in_order_across_growth) {
+  using superman_returns::graphics::guest::WorkBatch;
+  WorkBatch batch;
+  batch.bytes = {0xAA, 0xBB};
+  batch.ranges.push_back({0x1000, 2, 0});
+  const std::vector<uint8_t> captured(batch.bytes.capacity() + 1, 0xCC);
+
+  batch.AppendGuestBytes(captured.data(), captured.size());
+  batch.AppendGuestBytes(nullptr, 0);
+
+  bool rejected = false;
+  try {
+    batch.AppendGuestBytes(captured.data(), batch.bytes.max_size());
+  } catch (const std::length_error&) {
+    rejected = true;
+  }
+  SR_CHECK(rejected);
+  SR_CHECK_EQ(batch.bytes.size(), captured.size() + 2);
+  SR_CHECK_EQ(batch.bytes[0], 0xAAu);
+  SR_CHECK_EQ(batch.bytes[1], 0xBBu);
+  SR_CHECK(std::equal(captured.begin(), captured.end(), batch.bytes.begin() + 2,
+                      batch.bytes.end()));
+  SR_CHECK_EQ(batch.ranges.size(), 1u);
+  SR_CHECK_EQ(batch.ranges.front().offset, 0u);
+}
+
 SR_TEST(packet_check_cadence_limits_debug_capture) {
   using superman_returns::graphics::guest::IsCaptureFrame;
   SR_CHECK(IsCaptureFrame(0,120));SR_CHECK(!IsCaptureFrame(119,120));
@@ -37,8 +66,6 @@ SR_TEST(work_batch_shared_ranges_deduplicate_repeated_descriptors) {
 
 }
 #include <bit>
-#include <algorithm>
-#include <stdexcept>
 #include <thread>
 using namespace superman_returns::graphics::guest;
 SR_TEST(shadow_output_scale_follows_each_target_and_resets_after_shadow_pass) {

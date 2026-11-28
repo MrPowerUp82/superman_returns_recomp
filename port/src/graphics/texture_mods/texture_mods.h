@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -23,6 +24,8 @@ struct ModConfig {
   // written on it, to find a texture's key by looking at the game. "" = off,
   // "all", or comma-separated key prefixes ("81E9,7D58BD0F").
   std::string tag;
+  bool costume_slot = false;
+  bool exclude_costume_slots = false;
 };
 
 // The color a tagged texture is painted with (RGB).
@@ -36,7 +39,9 @@ class TextureMods {
   // True when the texture content was replaced (PNG or recipe). Only plain 2D
   // textures (one slice) are dumped or replaced; others pass untouched. With
   // nothing active it returns at once, without hashing.
-  bool Apply(guest::LinearTexture& texture);
+  bool Apply(guest::LinearTexture& texture, std::optional<uint64_t> known_key = {});
+  bool HasReplacement(uint64_t key) const { return replace_files_.contains(key); }
+  bool HasReplacements() const { return !replace_files_.empty(); }
   // In-code repaint by key; a user PNG for the same key wins. `wants` picks the
   // keys worth converting to an Image first (empty = every texture).
   void SetRecipe(std::function<bool(uint64_t key, Image&)> recipe,

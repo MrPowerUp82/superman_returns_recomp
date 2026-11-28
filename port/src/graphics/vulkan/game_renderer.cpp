@@ -196,6 +196,7 @@ bool GameRenderer::Draw(const guest::DrawPacket& draw,VkCommandBuffer command,Er
   // Uploads above are consumed even for a cut draw: later packets reference them.
   if(ui_cut_report_ && ui_cut_.ShouldSkip(draw.pixel_shader?draw.pixel_shader->hash:0)) {e={};return true;}
   if(!draw.vertex_shader || !shaders_) return Fail(e,"Captured vertex shader/lookup absent");
+  if(hide_costume_cape && hide_costume_cape(draw.vertex_shader->hash)) {e={};return true;}
   auto vs=shaders_(*draw.vertex_shader);shaders::ShaderResult ps{shaders::ShaderPoll::ready,{},{}};
   if(draw.pixel_shader) ps=shaders_(*draw.pixel_shader);
   if(vs.status==shaders::ShaderPoll::failed || ps.status==shaders::ShaderPoll::failed) {e={"Game shader",VK_ERROR_INITIALIZATION_FAILED,vs.status==shaders::ShaderPoll::failed?vs.diagnostic:ps.diagnostic};return false;}
@@ -221,6 +222,7 @@ bool GameRenderer::Draw(const guest::DrawPacket& draw,VkCommandBuffer command,Er
     if(!depth_resolver_.RecordAlias(command,destination,alias,targets_,resources_,state_,e,alias_options_)) return false;
   }
   lap(RecordProfile::kTargets);
+  const auto current_costume = costume_generation ? costume_generation() : 0;
   for(uint32_t slot=0;slot<32;++slot) if((draw.texture_fetch[slot][0]&3)==2) {
     auto id=TextureResourceId(draw.texture_fetch[slot]);
     // Only the value is read: look it up in place and Hold it, with no shared_ptr copy per slot.
@@ -245,7 +247,8 @@ bool GameRenderer::Draw(const guest::DrawPacket& draw,VkCommandBuffer command,Er
       continue;
     }
     const auto& capture=draw.textures[slot];if(!capture) return Fail(e,"Bound texture needs a captured upload or resolved image");
-    if(current && current->version==capture->version) continue;
+    if(current && current->version==capture->version &&
+       (!current->costume_texture || current->costume_generation==current_costume)) continue;
     const bool share_storage=guest::TextureStorageReuseEnabled(guest::TextureStorageBackend::kVulkan);
     const auto storage_fetch=guest::TextureStorageFetch(draw.texture_fetch[slot]);
     if(share_storage) {
@@ -253,14 +256,19 @@ bool GameRenderer::Draw(const guest::DrawPacket& draw,VkCommandBuffer command,Er
       auto shared=found==texture_storage_.end()?std::shared_ptr<TextureResource>{}:found->second.image.lock();
       // Serial numbers alone are not proof that two independently captured
       // snapshots contain the same bytes. The frontend shares the snapshot too.
-      if(shared && shared->version==capture->version && found->second.capture.lock()==capture) {
+      if(shared && shared->version==capture->version &&
+         (!shared->costume_texture || shared->costume_generation==current_costume) && found->second.capture.lock()==capture) {
         if(!resources_.AliasUploadedTexture(id,shared,e)) return false;
         ++stats_.texture_storage_reuses;if(profiling_) ++profile_.texture_storage_reuses;
         continue;
       }
     }
     guest::LinearTexture texture;std::string reason;if(!decoder_ || !decoder_(*capture,texture,reason)) {e={"Game texture",VK_ERROR_FORMAT_NOT_SUPPORTED,reason.empty()?"Captured texture decoder unavailable":reason};return false;}
+    if(current && current->costume_texture && current->costume_generation!=current_costume) resources_.ForgetTexture(id);
     if(!resources_.UploadTexture(id,texture,capture->version,e)) return false;
+    const auto& uploaded = *resources_.FindTexture(id);
+    uploaded->costume_generation=current_costume;
+    uploaded->costume_texture=texture.costume_texture;
     if(share_storage) {
       texture_storage_[storage_fetch]={*resources_.FindTexture(id),capture};
     }

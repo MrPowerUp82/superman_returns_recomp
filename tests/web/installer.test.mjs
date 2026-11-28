@@ -98,7 +98,15 @@ test('XDVDFS reader lists a packed image like the source folder', { skip: !fs.ex
 
 test('the real disc image: layout, SHA-256 of default.xex and every file', { skip: !fs.existsSync(path.join(root, 'game', 'default.xex')) || !fs.existsSync(xdvdfs) }, async () => {
   const iso = path.join(tmp, 'game.iso');
-  execFileSync(xdvdfs, ['pack', path.join(root, 'game'), iso], { stdio: 'ignore' });
+  const gameDir = path.join(root, 'game');
+  const disc = path.join(tmp, 'retail-disc');
+  const localOverlays = new Set(['ui_costumes.ast', 'text_costumes.ast']);
+  fs.cpSync(gameDir, disc, {
+    recursive: true,
+    filter: (source) => !(path.dirname(source) === path.join(gameDir, 'DATA') &&
+      localOverlays.has(path.basename(source).toLowerCase())),
+  });
+  execFileSync(xdvdfs, ['pack', disc, iso], { stdio: 'ignore' });
   const files = await openDisc(await openAsBlob(iso));
   const report = await inspectGame(files);
   assert.deepEqual(report.problems, []);

@@ -335,22 +335,30 @@ bool GamePipelineStore::CompatiblePass(TargetPass& pass,Error& e) {
   return Check(c_.f.vkCreateRenderPass(c_.device,&create,nullptr,&pass.render_pass),"Create prewarm compatible render pass",e);
 }
 bool GamePipelineStore::PrewarmObserved(shaders::VulkanShaderService& service,Error& e) {
-  uint64_t failures=0;const auto before=stats_.prewarmed;
+  uint64_t failures=0,deferred=0;const auto before=stats_.prewarmed;
   for(const auto& key:observed_) {
     if(pipelines_.contains(key))continue;
     GamePipelinePlan plan;TargetPass pass;Error failure;
     bool valid=DecodeGamePipelineSeed(key,plan,pass,failure);
     auto vs=valid?service.FindReadyByDigest(key[key.size()-2],shaders::ShaderStage::kVertex):nullptr;
     auto ps=valid && key.back()?service.FindReadyByDigest(key.back(),shaders::ShaderStage::kPixel):nullptr;
-    if(!valid || !vs || (key.back() && !ps) || !Validate(*vs,ps.get(),failure) ||
+    // A release can start without any locally generated SPIR-V. The
+    // descriptions stay cached, and the first matching draw builds its PSO
+    // from the runtime-compiled shader. Missing artifacts are expected here.
+    if(valid && (!vs || (key.back() && !ps))) {
+      ++deferred;++stats_.prewarm_deferred;
+      continue;
+    }
+    if(!valid || !Validate(*vs,ps.get(),failure) ||
         !ValidateGamePipelineFeatures(plan,pass.color_count,c_.properties.limits,c_.enabled_features,failure) ||
         !CompatiblePass(pass,failure) || !CreatePipeline(plan,pass,*vs,ps.get(),0,failure,true)) {
       ++failures;++stats_.prewarm_failed;
-      c_.Log("Vulkan description prewarm failed: "+(failure.message.empty()?std::string("ready SRVK artifact missing/ambiguous"):failure.message));
+      c_.Log("Vulkan description prewarm failed: "+failure.message);
     }
   }
   c_.Log("Vulkan description prewarm: observed="+std::to_string(observed_.size())+
-      " ready="+std::to_string(stats_.prewarmed-before)+" failed="+std::to_string(failures));
+      " ready="+std::to_string(stats_.prewarmed-before)+" deferred="+std::to_string(deferred)+
+      " failed="+std::to_string(failures));
   if(failures)return Fail(e,"Some observed Vulkan pipelines could not be prewarmed");
   e={};return true;
 }

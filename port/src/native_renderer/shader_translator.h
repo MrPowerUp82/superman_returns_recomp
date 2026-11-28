@@ -33,6 +33,9 @@ enum class TranslateState {
 class ShaderTranslator {
  public:
   static ShaderTranslator& Get();
+  // D3D12 publishes its selected adapter before starting guest GPU work.
+  static void SetInlineRayQuerySupported(bool supported);
+  static bool InlineRayQuerySupported();
 
   // True when sr_native_runtime_shaders is on and the tools were found.
   bool Enabled();

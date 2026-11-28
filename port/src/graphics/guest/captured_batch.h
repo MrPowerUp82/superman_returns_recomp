@@ -1,9 +1,12 @@
 #pragma once
 #include "shader_capture.h"
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -96,6 +99,17 @@ struct WorkBatch {
   std::vector<uint8_t, DefaultInitAllocator<uint8_t>> bytes;
   std::vector<CaptureRange> ranges;
   std::vector<CaptureRange> shared_ranges;
+  void AppendGuestBytes(const uint8_t* source, std::size_t length) {
+    if (!length) return;
+    const std::size_t offset = bytes.size();
+    if (length > bytes.max_size() - offset) {
+      throw std::length_error("Captured byte buffer is too large");
+    }
+    // Guest memory is separate from the batch. The allocator leaves each
+    // new byte uninitialized so memcpy is the only write to the new range.
+    bytes.resize(offset + length);
+    std::memcpy(bytes.data() + offset, source, length);
+  }
   void AppendSharedRange(const uint8_t* base, uint32_t address, uint32_t length) {
     if (!length) return;
     for (const auto& r : shared_ranges) {

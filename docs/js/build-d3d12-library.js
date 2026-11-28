@@ -16,7 +16,7 @@ export async function buildD3d12Library(containers, { emitterFactory, dxc, commo
         '\n#ifndef __spirv__\n#ifdef CONAN_RECOMP\nuint g_SpecConstants() { return g_SpecConstantsRuntime; }\n#else\nuint g_SpecConstants() { return 0; }\n#endif\n#endif\n';
       // The generic WASM DXC wrapper calls its output "spirv" even when the
       // arguments select DXIL. Validate the actual bytes before packing them.
-      const compiled = dxc.compileToSpirv(source, compileArguments(container.stage));
+      const compiled = dxc.compileToSpirv(source, compileArguments(container.stage, source));
       if (compiled.error || !compiled.spirv?.length) throw new Error(compiled.error || 'DXC produced no shader');
       const binary = new Uint8Array(compiled.spirv);
       signDxil(binary);

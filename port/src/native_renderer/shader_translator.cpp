@@ -56,6 +56,7 @@ namespace {
 namespace fs = std::filesystem;
 
 std::atomic<uint64_t> g_compile_started{0}, g_compile_failed{0}, g_disk_hits{0}, g_fetch_not_ready{0};
+std::atomic<bool> g_inline_ray_query_supported{true};
 
 struct Tools {
   bool ok = false;
@@ -95,7 +96,7 @@ fs::path FirstWith(const std::vector<fs::path>& dirs, const char* file) {
   return {};
 }
 
-Tools FindTools() {
+Tools FindTools(bool inline_ray_query) {
   Tools t;
   const fs::path exe = rex::filesystem::GetExecutableFolder();
   std::vector<fs::path> dirs;
@@ -158,6 +159,7 @@ Tools FindTools() {
     }
   }
   t.cache = root / fingerprint;
+  if (!inline_ray_query) t.cache /= "raster";
   if (!WritableDir(t.cache) || !WritableDir(t.cache / "tmp")) {
     t.why = "cache folder not writable: " + t.cache.string();
     return t;
@@ -228,12 +230,12 @@ struct Entry {
 
 class Impl {
  public:
-  Impl() {
+  explicit Impl(bool inline_ray_query) : inline_ray_query_(inline_ray_query) {
     if (!REXCVAR_GET(sr_native_runtime_shaders)) {
       REXLOG_INFO("runtime shaders: disabled (sr_native_runtime_shaders=false)");
       return;
     }
-    tools_ = FindTools();
+    tools_ = FindTools(inline_ray_query_);
     if (!tools_.ok) {
       REXLOG_WARN("runtime shaders: unavailable ({}); only the pre-shader library and the "
                   "embedded pack can supply shaders", tools_.why);
@@ -473,8 +475,9 @@ class Impl {
     // shadow receivers (shadowMapOffsetScales, patches 0017-0029) and the
     // water, whose reflection is ray-traced (gWaterSpec, patch 0031).
     const std::string_view source_text(reinterpret_cast<const char*>(src.data()), src.size());
-    const bool ray_query = !vertex && (source_text.find("shadowMapOffsetScales") != std::string_view::npos ||
-                                       source_text.find("gWaterSpec") != std::string_view::npos);
+    const bool ray_query = inline_ray_query_ && !vertex &&
+        (source_text.find("shadowMapOffsetScales") != std::string_view::npos ||
+         source_text.find("gWaterSpec") != std::string_view::npos);
     {
       std::ofstream f(std_hlsl, std::ios::binary);
       f.write(reinterpret_cast<const char*>(src.data()), std::streamsize(src.size()));
@@ -519,6 +522,7 @@ class Impl {
   }
 
   Tools tools_;
+  const bool inline_ray_query_;
   bool enabled_ = false;
   bool stop_ = false;
   std::mutex mutex_;
@@ -531,8 +535,15 @@ class Impl {
 };
 
 Impl& Instance() {
-  static Impl* impl = new Impl();  // never destroyed: workers may still be running at exit
-  return *impl;
+  // Never destroyed: workers may still be running at exit. Tool discovery can
+  // happen before D3D12 selects its adapter, so a raster worker cannot share
+  // the input, failure marker or DXIL of the ray-query worker.
+  if (g_inline_ray_query_supported.load()) {
+    static Impl* dxr = new Impl(true);
+    return *dxr;
+  }
+  static Impl* raster = new Impl(false);
+  return *raster;
 }
 
 // Fetch must not perform lazy tool discovery, filesystem work, or wait for a
@@ -546,6 +557,12 @@ ShaderTranslator& ShaderTranslator::Get() {
   static ShaderTranslator t;
   return t;
 }
+
+void ShaderTranslator::SetInlineRayQuerySupported(bool supported) {
+  g_inline_ray_query_supported.store(supported);
+}
+
+bool ShaderTranslator::InlineRayQuerySupported() { return g_inline_ray_query_supported.load(); }
 
 bool ShaderTranslator::Enabled() { return Instance().enabled(); }
 

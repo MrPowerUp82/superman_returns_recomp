@@ -32,6 +32,7 @@ struct LinearTexture {
   LinearFormat format = LinearFormat::kUnknown;
   std::array<uint32_t, 4> swizzle = {0, 1, 2, 3};
   uint32_t guest_format = 0, base_address = 0, base_size = 0;
+  bool costume_texture = false;
   struct Level {
     uint32_t width, height, row_pitch, rows;
     size_t offset;

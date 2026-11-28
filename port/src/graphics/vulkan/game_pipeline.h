@@ -65,7 +65,7 @@ public:
                      const shaders::CompiledShader*,Error&);
   void Retire(uint64_t serial) {pending_.Retire(serial);}
   struct Stats {uint64_t plans=0,memo_hits=0,created=0,attempts=0,failed=0,hits=0,
-      prewarmed=0,prewarm_failed=0;};
+      prewarmed=0,prewarm_failed=0,prewarm_deferred=0;};
   const Stats& stats() const {return stats_;}
 private:
   bool Validate(const shaders::CompiledShader&,const shaders::CompiledShader*,Error&) const;

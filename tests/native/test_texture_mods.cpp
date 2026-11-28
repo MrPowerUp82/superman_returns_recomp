@@ -236,6 +236,30 @@ SR_TEST(mods_color_png_keeps_the_original_alpha) {
   std::filesystem::remove_all(dir, ignored);
 }
 
+SR_TEST(mods_rgb_png_stays_in_its_costume_slot_and_preserves_alpha) {
+  const auto dir = FreshDir("sr_mods_costume_rgb");
+  const auto slot = dir / "Suits" / "Slot4";
+  std::filesystem::create_directories(slot);
+  auto texture = MaskedRgba8x8();
+  const uint64_t key = TextureKey(texture);
+  SR_CHECK(WritePng(slot / Named(key, ".rgb.png"), Solid(8, 8, 90)));
+  ModConfig global_config{{}, dir, true};
+  auto legacy_texture = texture;
+  SR_CHECK(TextureMods(global_config).Apply(legacy_texture));
+  global_config.exclude_costume_slots = true;
+  TextureMods global(std::move(global_config));
+  SR_CHECK(!global.Apply(texture));
+  ModConfig config{{}, slot, true};
+  config.costume_slot = true;
+  TextureMods suit(std::move(config));
+  SR_CHECK(suit.Apply(texture));
+  SR_CHECK_EQ(texture.data[0], 90u);
+  SR_CHECK_EQ(texture.data[3], 0u);
+  SR_CHECK_EQ(texture.data[7 * 4 + 3], 255u);
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+}
+
 SR_TEST(mods_alpha_png_replaces_only_alpha) {
   const auto dir = FreshDir("sr_mods_alpha");
   std::filesystem::create_directories(dir);

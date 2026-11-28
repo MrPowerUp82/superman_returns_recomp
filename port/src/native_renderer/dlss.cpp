@@ -30,11 +30,14 @@
 #include "native_renderer.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 
 #include <windows.h>
 
@@ -43,6 +46,7 @@
 #include <nvsdk_ngx_helpers.h>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 
@@ -97,7 +101,7 @@ constexpr NVSDK_NGX_PerfQuality_Value kQuality[] = {
 // -> 0 off, 1 DLAA, 2 Quality, 3 Balanced, 4 Performance. Off without the
 // D3D12 renderer, a DXR-capable NVIDIA device is not required (NGX decides).
 int Renderer::DlssMode() const {
-  if (packet_sink_ || dlss_unavailable_) return 0;
+  if (!dlss_frame_ready_ || dlss_unavailable_) return 0;
   static constexpr int kFromMenu[] = {0, 2, 3, 4, 1};
   const int menu = graphics_dlss_mode_;
   return menu >= 0 && menu <= 4 ? kFromMenu[menu] : 0;
@@ -114,6 +118,9 @@ uint32_t Renderer::DlssSceneVariant() const {
 
 
 struct DlssState {
+  enum class Startup { kIdle, kStarting, kReady, kFailed };
+  std::atomic<Startup> startup{Startup::kIdle};
+  std::thread startup_thread;
   bool initialized = false, failed = false;
   NVSDK_NGX_Parameter* params = nullptr;
   NVSDK_NGX_Handle* feature = nullptr;
@@ -145,6 +152,7 @@ constexpr float kNoHistory = 65000.0f;  // srMotionNdcFor's mark (shader_common.
 
 void DlssDeleter::operator()(DlssState* state) const {
   if (!state) return;
+  if (state->startup_thread.joinable()) state->startup_thread.join();
   if (state->feature) NVSDK_NGX_D3D12_ReleaseFeature(state->feature);
   if (state->params) NVSDK_NGX_D3D12_DestroyParameters(state->params);
   if (state->initialized) NVSDK_NGX_D3D12_Shutdown1(nullptr);
@@ -303,6 +311,81 @@ void Renderer::DlssJitter(float half_pixel[2]) {
   half_pixel[1] -= 2.0f * dlss_jitter_[1] / float(desc.Height);
 }
 
+void Renderer::DlssBeginFrame() {
+  dlss_frame_ready_ = false;
+  if (packet_sink_ || dlss_unavailable_ || graphics_dlss_mode_ <= 0) return;
+  if (!dlss_) dlss_.reset(new DlssState);
+  DlssState& s = *dlss_;
+  switch (s.startup.load(std::memory_order_acquire)) {
+    case DlssState::Startup::kReady: {
+      if (s.failed) {
+        dlss_unavailable_ = true;
+        return;
+      }
+      dlss_frame_ready_ = true;
+      // NVIDIA: at least 8 * (output / render)^2 phases.
+      const float ratio = DlssSceneRatio();
+      const uint32_t phases = uint32_t(std::ceil(8.0f / (ratio * ratio)));
+      const uint32_t phase = dlss_frame_ % phases + 1;
+      dlss_jitter_[0] = Halton(phase, 2) - 0.5f;
+      dlss_jitter_[1] = Halton(phase, 3) - 0.5f;
+      return;
+    }
+    case DlssState::Startup::kFailed:
+      dlss_unavailable_ = true;
+      return;
+    case DlssState::Startup::kStarting:
+      return;
+    case DlssState::Startup::kIdle:
+      break;
+  }
+
+  // The worker only initializes NGX. The render thread still records all
+  // commands, and observes readiness at the start of a complete frame.
+  s.startup.store(DlssState::Startup::kStarting, std::memory_order_relaxed);
+  try {
+    s.startup_thread = std::thread([&s, device = Microsoft::WRL::ComPtr<ID3D12Device>(device_)] {
+      const auto start = std::chrono::steady_clock::now();
+      const std::wstring dir = rex::filesystem::GetExecutableFolder().wstring();
+      // NGX's own log lines about the model (preset, version) go to our log, so
+      // which DLSS model really runs is on record.
+      NVSDK_NGX_FeatureCommonInfo info{};
+      info.LoggingInfo.LoggingCallback = [](const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
+        std::string_view m(message ? message : "");
+        if (m.find("reset") != m.npos || m.find("ersion") != m.npos || m.find("odel") != m.npos) {
+          while (!m.empty() && (m.back() == '\n' || m.back() == '\r')) m.remove_suffix(1);
+          REXLOG_INFO("dlss: ngx: {}", m);
+        }
+      };
+      info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+      NVSDK_NGX_Result r = NVSDK_NGX_D3D12_Init_with_ProjectID(
+          "6a0f5b5e-8a5c-4f8e-9d4c-5f2e1c3b7a90", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", dir.c_str(), device.Get(), &info);
+      if (NVSDK_NGX_FAILED(r)) {
+        REXLOG_ERROR("dlss: NGX init failed ({:08X}); is nvngx_dlss.dll next to the executable?", uint32_t(r));
+        s.startup.store(DlssState::Startup::kFailed, std::memory_order_release);
+        return;
+      }
+      s.initialized = true;
+      int available = 0;
+      if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_GetCapabilityParameters(&s.params)) || !s.params ||
+          NVSDK_NGX_FAILED(s.params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available)) ||
+          !available) {
+        REXLOG_ERROR("dlss: DLSS is not available on this GPU / driver");
+        s.startup.store(DlssState::Startup::kFailed, std::memory_order_release);
+        return;
+      }
+      REXLOG_INFO("dlss: NGX initialized, DLSS available ({} ms, background thread)",
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - start).count());
+      s.startup.store(DlssState::Startup::kReady, std::memory_order_release);
+    });
+  } catch (const std::system_error& error) {
+    REXLOG_ERROR("dlss: could not start NGX initialization: {}", error.what());
+    s.startup.store(DlssState::Startup::kFailed, std::memory_order_relaxed);
+    dlss_unavailable_ = true;
+  }
+}
+
 void Renderer::DlssOnDepthResolve(HostSurface& src) {
   dlss_depth_just_resolved_ = !dlss_scene_done_ && src.samples == 1 && !src.shadow &&
                               src.resource && src.width >= 1024;  // guest size: the host one is below it while upscaling
@@ -342,42 +425,6 @@ void Renderer::DlssOnColorResolve(HostSurface& src) {
   const float bias = upscale && out_w > 0 ? std::log2(float(w) / float(out_w)) : 0.0f;
   if (bias != g_dlss_mip_bias) REXLOG_INFO("dlss: texture mip bias {:.3f} (scene {} -> {})", bias, w, out_w);
   g_dlss_mip_bias = bias;
-
-  if (!s.initialized) {
-    wchar_t module[MAX_PATH];
-    GetModuleFileNameW(nullptr, module, MAX_PATH);
-    const std::wstring dir = std::filesystem::path(module).parent_path().wstring();
-    // NGX's own log lines about the model (preset, version) go to our log, so
-    // which DLSS model really runs is on record.
-    NVSDK_NGX_FeatureCommonInfo info{};
-    info.LoggingInfo.LoggingCallback = [](const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
-      std::string_view m(message ? message : "");
-      if (m.find("reset") != m.npos || m.find("ersion") != m.npos || m.find("odel") != m.npos) {
-        while (!m.empty() && (m.back() == '\n' || m.back() == '\r')) m.remove_suffix(1);
-        REXLOG_INFO("dlss: ngx: {}", m);
-      }
-    };
-    info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
-    NVSDK_NGX_Result r = NVSDK_NGX_D3D12_Init_with_ProjectID(
-        "6a0f5b5e-8a5c-4f8e-9d4c-5f2e1c3b7a90", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", dir.c_str(), device_, &info);
-    if (NVSDK_NGX_FAILED(r)) {
-      REXLOG_ERROR("dlss: NGX init failed ({:08X}); is nvngx_dlss.dll next to the executable?", uint32_t(r));
-      s.failed = true;
-      dlss_unavailable_ = true;
-      return;
-    }
-    s.initialized = true;
-    int available = 0;
-    if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_GetCapabilityParameters(&s.params)) ||
-        NVSDK_NGX_FAILED(s.params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available)) ||
-        !available) {
-      REXLOG_ERROR("dlss: DLSS is not available on this GPU / driver");
-      s.failed = true;
-      dlss_unavailable_ = true;
-      return;
-    }
-    REXLOG_INFO("dlss: NGX initialized, DLSS available");
-  }
 
   // The resources and the feature for this size and mode.
   if (!s.feature || s.width != w || s.height != h || s.out_width != out_w || s.mode != mode) {
@@ -653,12 +700,6 @@ void Renderer::DlssEndFrame() {
   dlss_depth_just_resolved_ = false;
   dlss_scene_depth_ = nullptr;
   ++dlss_frame_;
-  // NVIDIA: at least 8 * (output / render)^2 phases.
-  const float ratio = DlssSceneRatio();
-  const uint32_t phases = uint32_t(std::ceil(8.0f / (ratio * ratio)));
-  const uint32_t phase = dlss_frame_ % phases + 1;
-  dlss_jitter_[0] = DlssMode() ? Halton(phase, 2) - 0.5f : 0.0f;
-  dlss_jitter_[1] = DlssMode() ? Halton(phase, 3) - 0.5f : 0.0f;
 }
 
 bool Renderer::DlssApplied() const {

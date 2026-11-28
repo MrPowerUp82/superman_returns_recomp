@@ -202,7 +202,9 @@ SR_TEST(vulkan_observed_descriptions_persist_and_prewarm_from_ready_library_only
     shaders::VulkanShaderConfig missing;missing.cache=directory/"empty";missing.abi=shaders::ShaderAbi::kGlobal;
     shaders::VulkanShaderService service(missing,{});
     GamePipelineStore third(c);SR_CHECK(third.Initialize({&layout,1},cache,e,shaders::ShaderAbi::kGlobal));
-    SR_CHECK(!third.PrewarmObserved(service,e));SR_CHECK_EQ(third.stats().prewarm_failed,1u);
+    SR_CHECK(third.PrewarmObserved(service,e));
+    SR_CHECK_EQ(third.stats().prewarm_deferred,1u);
+    SR_CHECK_EQ(third.stats().prewarm_failed,0u);
     SR_CHECK(bool(third.Acquire(draw,pass,vs,&ps,1,e))); // fallback remains available
   }
   std::filesystem::remove_all(directory);

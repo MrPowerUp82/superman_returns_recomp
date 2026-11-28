@@ -624,6 +624,7 @@ class Renderer : public NativeFrontend {
   void DlssJitter(float half_pixel[2]);
   void DlssOnDepthResolve(HostSurface& src);
   void DlssOnColorResolve(HostSurface& src);
+  void DlssBeginFrame();
   void DlssEndFrame();
   void DlssReleaseFeature();  // keeps NGX; the feature and history follow the new size
   // Scene resolution / output resolution of the current mode (1 = off or DLAA).
@@ -724,6 +725,7 @@ class Renderer : public NativeFrontend {
   // The scene is resolved more than once a frame: DLSS runs at the last one,
   // counted the frame before.
   int dlss_scene_resolves_ = 0, dlss_scene_resolves_prev_ = 0;
+  bool dlss_frame_ready_ = false;
   bool dlss_scene_done_ = false;  // DLSS ran this frame
   bool dlss_camera_ = false, dlss_prev_camera_ = false;
   float dlss_view_proj_[16] = {}, dlss_prev_view_proj_[16] = {};
@@ -1076,6 +1078,8 @@ class Renderer : public NativeFrontend {
   struct TextureEntry {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     uint32_t srv_index = 0;
+    uint32_t costume_generation = 0;
+    bool costume_texture = false;
     std::unique_ptr<TextureTrackingEntry> tracking;
     uint64_t resource_version=0;
     std::unique_ptr<D3DTextureSnapshot> update_snapshot;

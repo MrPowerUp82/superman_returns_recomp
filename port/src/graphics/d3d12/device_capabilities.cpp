@@ -7,6 +7,20 @@
 #include <string>
 
 namespace superman_returns::graphics::d3d12 {
+bool SupportsInlineRayQuery(ID3D12Device* device) {
+  if (!device) return false;
+  D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+  D3D12_FEATURE_DATA_SHADER_MODEL shader_model{D3D_SHADER_MODEL_6_5};
+  Microsoft::WRL::ComPtr<ID3D12Device5> device5;
+  return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options,
+                                                sizeof(options))) &&
+      options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 &&
+      SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device5))) &&
+      SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shader_model,
+                                           sizeof(shader_model))) &&
+      shader_model.HighestShaderModel >= D3D_SHADER_MODEL_6_5;
+}
+
 void LogDeviceCapabilities(ID3D12Device* device) {
   if (!device) {
     REXLOG_WARN("native D3D12 capabilities: device unavailable");

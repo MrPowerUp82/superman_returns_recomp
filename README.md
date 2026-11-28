@@ -84,6 +84,20 @@ O campo **Traje** do launcher escolhe a roupa do Superman sem desbloquear nada e
 - A skin aparece quando o Superman está com o traje do filme. Com outro traje vestido no menu do jogo, o log avisa.
 - `--sr_costume` também aceita `1` (Pod Suit), que ainda não foi testado. O jogo volta ao traje do filme quando recria o Superman em cinemáticas e cargas de fase, e o traje escolhido é vestido de novo nessas horas.
 
+#### Slots personalizados na Fortaleza
+
+Com uma cópia local de [Superman-Returns-PC](https://github.com/gangg111/Superman-Returns-PC), rode na raiz do projeto:
+
+```powershell
+python tools/graphics/native_costumes.py --data game/DATA --pc-tools ../Superman-Returns-PC/tools/ui
+```
+
+O comando gera `ui_costumes.AST` e `text_costumes.AST` a partir dos arquivos locais. O jogo monta os dois na próxima inicialização. Fora de um objetivo ativo, abra o mapa com **Back** (`Tab`), use **Y** (`P`) para entrar na **Fortaleza da Solidão** e abra **Trajes** para acessar os slots 4, 5 e 6. Use o traje **Padrão do jogo** no launcher para que o jogo controle a seleção.
+
+- Coloque os PNGs em `textures/Suits/Slot4`, `Slot5` ou `Slot6`, ao lado do executável. Cada slot aceita `body.png`, `briefs_boots.png`, `body_normal.png`, `briefs_boots_normal.png` e substituições por [chave deste projeto](docs/kingdom-come-texture-map-2026-10-28.md). Use a chave local para editar outras texturas, incluindo as da capa.
+- Em `costume.toml`, use `name = "Meu traje"` para renomear um slot e `cape = false` para começar com a capa escondida. O botão **Y** alterna a capa no menu.
+- Para incluir `thumb.png` ou `fullsize.png` como prévias, instale o Pillow e acrescente `--suits-dir <caminho-para-textures/Suits>` ao comando de geração. Gere os arquivos novamente após editar as prévias.
+
 ### Texturas (dump e troca)
 
 Funciona nos dois backends nativos (Direct3D 12 e Vulkan):
@@ -94,7 +108,7 @@ Guia completo para criar skins (em inglês): [docs/texture-modding.md](docs/text
 - `--sr_texture_tag=all` pinta cada textura de uma cor com a chave escrita nela, para achar no jogo qual arquivo editar. Também aceita prefixos de chave: `--sr_texture_tag=7D58,D25F`.
 - A pasta `textures\` ao lado do executável (ou `--sr_texture_replace_dir=<pasta>`), com subpastas, troca as texturas. O PNG precisa ter o mesmo tamanho da original; senão, o log avisa e a original fica. Um PNG vence a skin para a mesma chave.
   - `<chave>.png` troca cor e alfa.
-  - `<chave>.color.png` troca só a cor e mantém o alfa original. O jogo usa o alfa como máscara (cabelo, brilho), não como transparência, e editores de imagem gravam preto embaixo do alfa 0: foi isso que deixou a cabeça e as mãos pretas.
+  - `<chave>.color.png` ou `<chave>.rgb.png` troca só a cor e mantém o alfa original. O jogo usa o alfa como máscara (cabelo, brilho), não como transparência, e editores de imagem gravam preto embaixo do alfa 0: foi isso que deixou a cabeça e as mãos pretas.
   - `<chave>.alpha.png` troca só o alfa (cinza).
   - Num `<chave>.png` antigo, o jogo devolve a cor original onde o editor gravou preto sob alfa 0, e mantém o alfa original se o PNG foi salvo sem alfa.
 - `--sr_texture_replace=false` desliga as trocas e as skins.

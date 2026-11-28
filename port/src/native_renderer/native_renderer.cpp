@@ -5,6 +5,7 @@
 // docs/native-port-plan.md section 2.
 //
 #include "native_renderer.h"
+#include "../graphics/texture_mods/texture_mods_runtime.h"
 #include "command_batch_policy.h"
 #include "packet_sink_policy.h"
 #include "guest_cpu_profile.h"
@@ -81,6 +82,7 @@
 #include "sdk_compat.h"
 #include "sr_graphics_system.h"
 #include "shader_pack.h"
+#include "shader_dxr.h"
 #include "shader_registry.h"
 #include "shader_translator.h"
 #include "vertex_signature.h"
@@ -1489,14 +1491,7 @@ bool Renderer::EnsureInitialized() {
   }
   init_failed_ = false;
   graphics_options_epoch_=graphics::SharedGraphicsOptions()->BeginBackend(graphics::NativeApi::kD3D12);
-  D3D12_FEATURE_DATA_D3D12_OPTIONS5 ray_options{};
-  ray_tracing_capable_=SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,
-      &ray_options,sizeof(ray_options))) && ray_options.RaytracingTier>=D3D12_RAYTRACING_TIER_1_1;
-  D3D12_FEATURE_DATA_SHADER_MODEL ray_shader_model{D3D_SHADER_MODEL_6_5};
-  ComPtr<ID3D12Device5> ray_device;
-  ray_tracing_capable_=ray_tracing_capable_ && SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&ray_device))) &&
-      SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&ray_shader_model,sizeof(ray_shader_model))) &&
-      ray_shader_model.HighestShaderModel>=D3D_SHADER_MODEL_6_5;
+  ray_tracing_capable_ = graphics::d3d12::SupportsInlineRayQuery(device_);
   if (ray_tracing_capable_ && !packet_sink_) buffer_stock_.Start(device_);
   initialized_ = true;
   return true;
@@ -2227,6 +2222,7 @@ bool Renderer::BeginFrame() {
     return false;
   }
   ApplyGraphicsFrameOptions();
+  DlssBeginFrame();
   fxaa_scene_applied_=false;
   uint64_t wait_value = frame_fence_values_[frame_index_];
   auto wait_start = std::chrono::steady_clock::now();
@@ -3173,8 +3169,10 @@ bool Renderer::BindRenderTargets(uint8_t* base, uint32_t dev, DXGI_FORMAT rtv_fo
 
 bool PackShaderLookup(uint64_t hash, bool vertex, const void** data, size_t* size) {
   if (!REXCVAR_GET(sr_native_shader_dir).empty()) return false;
+  const bool inline_ray_query = ShaderTranslator::InlineRayQuerySupported();
   if (const ShaderLibrary* lib = PreShaderLibrary()) {
-    if (const PreShader* s = lib->Find(hash, vertex)) {
+    if (const PreShader* s = lib->Find(hash, vertex);
+        s && DxilUsableOnDevice(s->dxil, inline_ray_query)) {
       *data = s->dxil.data();
       *size = s->dxil.size();
       return true;
@@ -3184,7 +3182,8 @@ bool PackShaderLookup(uint64_t hash, bool vertex, const void** data, size_t* siz
   }
   const ShaderPackView& pack = EmbeddedShaderPack();
   ShaderPackEntry e;
-  if (pack.count() && !REXCVAR_GET(sr_native_ignore_pack) && pack.Find(hash, vertex, e)) {
+  if (pack.count() && !REXCVAR_GET(sr_native_ignore_pack) && pack.Find(hash, vertex, e) &&
+      DxilUsableOnDevice({pack.base() + e.offset, e.size}, inline_ray_query)) {
     *data = pack.base() + e.offset;
     *size = e.size;
     return true;
@@ -3237,10 +3236,12 @@ const std::vector<uint8_t>* Renderer::LoadShader(uint64_t hash, bool vertex) {
   std::snprintf(name, sizeof(name), "%016llX.%s.dxil", (unsigned long long)hash,
                 vertex ? "vs" : "ps");
   std::unique_ptr<std::vector<uint8_t>> data;
+  const bool inline_ray_query = ShaderTranslator::InlineRayQuerySupported();
   const ShaderLibrary* lib =
       REXCVAR_GET(sr_native_shader_dir).empty() ? PreShaderLibrary() : nullptr;
   if (lib) {
-    if (const PreShader* s = lib->Find(hash, vertex)) {
+    if (const PreShader* s = lib->Find(hash, vertex);
+        s && DxilUsableOnDevice(s->dxil, inline_ray_query)) {
       data = std::make_unique<std::vector<uint8_t>>(s->dxil);
       auto* result = data.get();
       shader_bytecode_[hash] = std::move(data);
@@ -3254,7 +3255,8 @@ const std::vector<uint8_t>* Renderer::LoadShader(uint64_t hash, bool vertex) {
   if (pack.count() && REXCVAR_GET(sr_native_shader_dir).empty() &&
       !REXCVAR_GET(sr_native_ignore_pack)) {
     ShaderPackEntry e;
-    if (pack.Find(hash, vertex, e)) {
+    if (pack.Find(hash, vertex, e) &&
+        DxilUsableOnDevice({pack.base() + e.offset, e.size}, inline_ray_query)) {
       data = std::make_unique<std::vector<uint8_t>>(pack.base() + e.offset,
                                                     pack.base() + e.offset + e.size);
     }
@@ -3263,6 +3265,10 @@ const std::vector<uint8_t>* Renderer::LoadShader(uint64_t hash, bool vertex) {
     if (f) {
       data = std::make_unique<std::vector<uint8_t>>((std::istreambuf_iterator<char>(f)),
                                                     std::istreambuf_iterator<char>());
+      if (!DxilUsableOnDevice(*data, inline_ray_query)) {
+        REXLOG_WARN("native: unsupported shader {} from {}", name, shader_dir_);
+        data.reset();
+      }
     }
   }
   if (!data && REXCVAR_GET(sr_native_shader_dir).empty()) {
@@ -3773,11 +3779,12 @@ uint32_t Renderer::GetTextureSrvIndex(uint8_t* base, const uint32_t fetch[6],
   const auto storage_fetch=graphics::guest::TextureStorageFetch(std::span<const uint32_t,6>(fetch,6),share_storage);
   uint64_t key = share_storage ? XXH3_64bits(storage_fetch.data(),sizeof(storage_fetch)) :
       texture_tracking_mode_==TextureTrackingMode::On ? XXH3_64bits(fetch,6*sizeof(uint32_t)) : XXH3_64bits(key_parts, sizeof(key_parts));
+  const uint32_t costume_generation = graphics::texture_mods::CostumeGeneration();
   auto it = textures_.find(key);
-  if(it!=textures_.end() && (share_storage ?
+  if(it!=textures_.end() && ((it->second.costume_texture && it->second.costume_generation != costume_generation) || (share_storage ?
       graphics::guest::TextureStorageFetch(it->second.descriptor)!=storage_fetch :
       texture_tracking_mode_==TextureTrackingMode::On &&
-      !TextureDescriptorMatches(it->second.descriptor,std::span<const uint32_t,6>(fetch,6)))) {
+      !TextureDescriptorMatches(it->second.descriptor,std::span<const uint32_t,6>(fetch,6))))) {
     // A hash bucket is not descriptor identity. Retire even a colliding key.
     RetireTexture(it->second.resource,it->second.srv_index);
     textures_.erase(it);it=textures_.end();
@@ -3931,6 +3938,7 @@ uint32_t Renderer::GetTextureSrvIndex(uint8_t* base, const uint32_t fetch[6],
     return entry.srv_index;
   }
   TextureEntry& entry = textures_[key];
+  entry.costume_generation = costume_generation;
   if (!CreateTexture(fetch, entry)) {
     textures_.erase(key);
     return 0;
@@ -4129,6 +4137,7 @@ uint32_t Renderer::CreateTexture(const uint32_t fetch[6], TextureEntry& entry) {
       decoded=std::move(snapshot_decoded);pre_hash=entry.tracking->proof.hash;
     }
   }
+  entry.costume_texture = decoded.costume_texture;
   D3D12_HEAP_PROPERTIES heap{};
   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
   D3D12_RESOURCE_DESC desc{};
@@ -5388,6 +5397,7 @@ bool Renderer::PrepareDraw(uint8_t* base, uint32_t dev, uint32_t prim,
   const auto shader_b = CaptureGuestShader(ps_obj);
   for (const auto& shader : {shader_a, shader_b})
     if (shader) (shader->vertex ? vs_hash : ps_hash) = shader->hash;
+  if (graphics::texture_mods::HideCostumeCape(vs_hash)) return false;
   uint32_t decl = Load32(base, dev + kDevVertexDecl);
   static const uint64_t skip_ps = [] {
     std::string v = REXCVAR_GET(sr_native_skip_ps);
@@ -7694,7 +7704,7 @@ void Renderer::CompleteGuestDraw() {
   HostSurface* completed_scene=bound_rts_[0];
   // Capture after the scene filter actually draws, before resolves clear the
   // bound targets and before HUD draws (which benchmarks intentionally omit).
-  if(fxaa_ && graphics_dlss_mode_==0 && current_ps_hash_==benchmark::kSceneFilterPs &&
+  if(fxaa_ && !DlssMode() && current_ps_hash_==benchmark::kSceneFilterPs &&
      !SkipGpuDraw() && bound_rts_[0]) {
     fxaa_scene_applied_=ApplyFxaa(*bound_rts_[0]);
   }
@@ -7709,7 +7719,7 @@ void Renderer::PublishGraphicsOptions() {
   report.request_revision=graphics_frame_request_.request_revision;
   report.frame=frame_count_+1;
   ReportRtFeatures(report);
-  // DLSS (dlss.cpp): NGX starts at the first scene with a mode on.
+  // NGX initializes in the background while a DLSS mode is requested.
 #if SR_HAS_DLSS
   const bool dlss_capable = !packet_sink_ && !dlss_unavailable_;
   report.features[4] = {dlss_capable, dlss_capable,
@@ -8738,9 +8748,7 @@ void Renderer::EndCmd(uint8_t* base) {
 void Renderer::CaptureBytes(uint8_t* base, uint32_t address, uint32_t length) {
   if (!length) return;
   size_t offset = batch_->bytes.size();
-  // Appending the source range constructs the new bytes directly. resize()
-  // value-initializes (zeros) them before the memcpy, doubling the writes.
-  batch_->bytes.insert(batch_->bytes.end(), base + address, base + address + length);
+  batch_->AppendGuestBytes(base + address, length);
   if (batch_->ranges.size() > cur_.range_first) {
     CaptureRange& last = batch_->ranges.back();
     if (uint64_t(last.address) + last.length == address &&
@@ -8942,8 +8950,7 @@ void Renderer::CaptureRing(uint8_t* base, uint32_t dev) {
     uint32_t n = current - ring_last_;
     if (!cur_.ring_bytes) cur_.ring_offset = uint32_t(batch_->bytes.size());
     if (cur_.ring_offset + cur_.ring_bytes == batch_->bytes.size()) {
-      // Append directly, avoiding a zero-fill pass over every captured PM4 command.
-      batch_->bytes.insert(batch_->bytes.end(), base + ring_last_, base + ring_last_ + n);
+      batch_->AppendGuestBytes(base + ring_last_, n);
       cur_.ring_bytes += n;
     }
   } else if (ring_last_) {
@@ -9232,7 +9239,7 @@ void Renderer::Execute(uint8_t* base, const WorkBatch& batch, const WorkCmd& cmd
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       temporal_.ObserveHudBoundary();
     }
-    if (fxaa_ && cmd.pass == kPassRenderHud && upscale_rt_ && frame_open_) {
+    if (fxaa_ && !DlssMode() && cmd.pass == kPassRenderHud && upscale_rt_ && frame_open_) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       ApplyFxaa(*upscale_rt_);
     }

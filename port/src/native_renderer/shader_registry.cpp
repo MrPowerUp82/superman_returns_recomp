@@ -46,6 +46,7 @@
 #include "shader_container.h"
 #include "shader_library.h"
 #include "shader_translator.h"
+#include "shader_dxr.h"
 #include "../graphics/guest/shader_constant_cache.h"
 
 REXCVAR_DEFINE_STRING(sr_native_dump_shader_dir, "", "Superman Returns Native",
@@ -276,24 +277,20 @@ void DumpContainer(uint8_t* base, uint32_t container, const GuestShaderInfo& inf
   WriteContainer(DumpDir(), name, base + container, header.total_size());
 }
 
-// Hands the container to the runtime translator (shader_translator.h) when no
-// library supplies the shader: the hash is then the creation hash of these
-// very bytes, which is what LoadShader will ask for. The audited RT variant
-// always gets original bytes, including when a pre-shader supplies the base.
+// Translate original library bytes if its shader needs an unavailable GPU
+// feature. Otherwise translate guest bytes only when no library covers them.
 void OfferTranslation(uint8_t* base, uint32_t container, const GuestShaderInfo& info) {
-  if (const ShaderLibrary* lib = PreShaderLibrary();
-      lib) {
-    if (const PreShader* shader = lib->Find(info.container_hash, info.is_vertex)) {
-      return;
-    }
+  const ShaderLibrary* lib = PreShaderLibrary();
+  const PreShader* shader = lib ? lib->Find(info.container_hash, info.is_vertex) : nullptr;
+  if (shader && DxilUsableOnDevice(shader->dxil, ShaderTranslator::InlineRayQuerySupported())) {
+    return;
   }
   ShaderTranslator& translator = ShaderTranslator::Get();
   if (!translator.Enabled()) return;
-  static std::mutex mutex;
-  static std::unordered_set<uint64_t> offered;
-  {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (!offered.insert(info.container_hash ^ (info.is_vertex ? 1ull : 0ull)).second) return;
+  if (shader) {
+    translator.Offer(info.container_hash, info.is_vertex, shader->container.data(),
+                     shader->container.size());
+    return;
   }
   ShaderContainerHeader header;
   if (!ParseShaderContainerHeader(base + container, GuestAvailable(container), header)) return;
@@ -396,6 +393,7 @@ void TryRegisterInlineShaders(uint8_t* base, uint32_t vs_obj, uint32_t ps_obj) {
     if (g_shaders.count(obj) || g_unknown.count(obj)) continue;
     GuestShaderInfo info;
     if (uint32_t c = ResolveInline(base, obj, vertex, info)) {
+      OfferTranslation(base, c, info);
       RegisterLocked(obj, info, "draw-time");
       continue;
     }

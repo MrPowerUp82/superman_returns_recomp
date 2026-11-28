@@ -23,6 +23,7 @@ void Renderer::DlssCaptureCamera() {}
 void Renderer::DlssJitter(float[2]) {}
 void Renderer::DlssOnDepthResolve(HostSurface&) {}
 void Renderer::DlssOnColorResolve(HostSurface&) {}
+void Renderer::DlssBeginFrame() {}
 void Renderer::DlssEndFrame() {}
 void Renderer::DlssReleaseFeature() {}
 

@@ -78,6 +78,8 @@ struct Host {
       texture_mods::ApplyTextureMods(result);  // dump, PNG replacement, costume skins
       return true;};
     game=std::make_unique<GameFrame>(context,gpu_mutex,std::move(lookup),std::move(decode));
+    game->Renderer().costume_generation=texture_mods::CostumeGeneration;
+    game->Renderer().hide_costume_cape=texture_mods::HideCostumeCape;
     game->output_extent=[] {
       const auto request=SharedGraphicsOptions()->Snapshot();
       constexpr uint32_t widths[]{960,1280,1600,1920,2560,3840},heights[]{540,720,900,1080,1440,2160};

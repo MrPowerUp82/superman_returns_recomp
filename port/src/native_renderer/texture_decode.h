@@ -30,6 +30,7 @@ struct DecodedTexture {
   uint32_t guest_format = 0;
   uint32_t base_address = 0;
   uint32_t base_size = 0;  // guest bytes of the base level (all slices/faces)
+  bool costume_texture = false;
   struct Level {
     uint32_t width, height;
     uint32_t row_pitch;   // bytes per row of blocks (tightly packed)

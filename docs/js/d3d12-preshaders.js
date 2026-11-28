@@ -6,9 +6,10 @@ import { dxilContainerHash } from './dxil-container-hash.js';
 export const D3D12_LIBRARY_NAME = 'superman_returns_shaders.srsl';
 const encoder = new TextEncoder();
 
-export function compileArguments(stage) {
+export function compileArguments(stage, source = '') {
   if (stage !== 'vs' && stage !== 'ps') throw new Error('Invalid shader stage');
-  return ['-T', `${stage}_6_0`, '-HV', '2021', '-all-resources-bound', '-Wno-ignored-attributes', '-Qstrip_debug'];
+  const rayQuery = stage === 'ps' && /shadowMapOffsetScales|gWaterSpec/.test(source);
+  return ['-T', `${stage}_6_${rayQuery ? 5 : 0}`, '-HV', '2021', '-all-resources-bound', '-Wno-ignored-attributes', '-Qstrip_debug'];
 }
 
 export function validateDxil(binary) {

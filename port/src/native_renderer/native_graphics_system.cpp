@@ -56,6 +56,8 @@
 #include "sdk_compat.h"
 #if SR_NATIVE_RENDERER_BUILD
 #include "native_renderer.h"
+#include "shader_translator.h"
+#include "../graphics/d3d12/device_capabilities.h"
 #endif
 #if SR_HAS_LSFG
 #include "presenter_factory.h"
@@ -85,6 +87,15 @@ namespace gpu = rex::graphics;
 
 namespace {
 std::atomic<D3D12NativeGraphicsSystem*> g_active_system{nullptr};
+
+#if SR_NATIVE_RENDERER_BUILD
+void ConfigureD3D12ShaderProfile(rex::ui::GraphicsProvider& provider) {
+  auto& d3d12_provider = static_cast<rex::ui::d3d12::D3D12Provider&>(provider);
+  const bool inline_ray_query = graphics::d3d12::SupportsInlineRayQuery(d3d12_provider.GetDevice());
+  ShaderTranslator::SetInlineRayQuerySupported(inline_ray_query);
+  REXLOG_INFO("native D3D12 shader profile: {}", inline_ray_query ? "DXR" : "raster");
+}
+#endif
 
 // Windows graphics preferences can reorder EnumAdapters1 per executable.
 // Resolve the launcher's LUID inside this process before creating the provider.
@@ -243,6 +254,9 @@ rex::X_STATUS D3D12NativeGraphicsSystem::SetupPresentation(rex::ui::WindowedAppC
     REXLOG_ERROR("native graphics: unable to create the {} provider",vulkan?"Vulkan":"D3D12");
     return X_STATUS_UNSUCCESSFUL;
   }
+#if SR_NATIVE_RENDERER_BUILD
+  if (!vulkan) ConfigureD3D12ShaderProfile(*provider_);
+#endif
   app_context_ = app_context;
   auto loss = [](bool, bool) {
     rex::FatalError("Graphics device lost (probably due to an internal error)");
@@ -281,6 +295,9 @@ rex::X_STATUS D3D12NativeGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDis
     if (!ResolveLauncherGpu()) return X_STATUS_UNSUCCESSFUL;
     provider_ = rex::ui::d3d12::D3D12Provider::Create();
     if (!provider_) return X_STATUS_UNSUCCESSFUL;
+#if SR_NATIVE_RENDERER_BUILD
+    ConfigureD3D12ShaderProfile(*provider_);
+#endif
   }
   // GPU registers: 0x7FC80000-0x7FC8FFFF.
   memory_->AddVirtualMappedRange(0x7FC80000, 0xFFFF0000, 0x0000FFFF, this, &ReadRegisterThunk,

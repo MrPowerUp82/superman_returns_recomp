@@ -75,6 +75,8 @@ struct TextureResource {
   uint32_t layers=1,mips=1;
   VkImageViewType view_type=VK_IMAGE_VIEW_TYPE_2D;
   uint64_t version=0;VkDeviceSize allocation=0;
+    uint32_t costume_generation=0;
+    bool costume_texture=false;
   VkImageUsageFlags usage=0;
   uint64_t held_serial=0;  // see BufferResource::held_serial
   ~TextureResource();

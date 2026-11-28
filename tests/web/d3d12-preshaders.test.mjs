@@ -97,3 +97,10 @@ test('D3D12 builder supplies runtime spec constants and isolates failed translat
   assert.equal(new TextDecoder().decode(result.bytes.subarray(0, 8)), 'SRSHLIB\0');
   assert.equal(progress.at(-1).done, 2);
 });
+
+test('only D3D12 ray-query pixel shaders target Shader Model 6.5', () => {
+  assert.equal(compileArguments('ps', 'shadowMapOffsetScales')[1], 'ps_6_5');
+  assert.equal(compileArguments('ps', 'gWaterSpec')[1], 'ps_6_5');
+  assert.equal(compileArguments('vs', 'gWaterSpec')[1], 'vs_6_0');
+  assert.equal(compileArguments('ps', 'ordinary pixel shader')[1], 'ps_6_0');
+});

@@ -8,6 +8,14 @@ TextureMods& GlobalTextureMods();
 // Called right after each guest texture is decoded, before upload.
 // True when the content was replaced: it is RGBA8 now, whatever the guest format.
 bool ApplyTextureMods(guest::LinearTexture& texture);
+int CustomCostume();
+void SetCustomCostume(int slot);
+void RestoreCustomCostume();
+uint32_t CostumeGeneration();
+std::string CustomCostumeName(int slot);
+bool CostumeCapeShown(int slot);
+void SetCostumeCapeShown(int slot, bool shown);
+bool HideCostumeCape(uint64_t vertex_shader);
 // Registers the selected costume skin's recipe (costume_skin.cpp); no-op without one.
 void InstallCostumeSkin(TextureMods& mods);
 // Suit body textures, decoded whenever the game dresses Superman in that suit.

@@ -61,6 +61,8 @@ public:
   // Title benchmark: skip every draw after the scene filter of each frame and
   // report per frame whether the filter was drawn.
   void EnableUiCut(std::function<void(bool)> report) {ui_cut_report_=std::move(report);}
+  std::function<uint32_t()> costume_generation;
+  std::function<bool(uint64_t)> hide_costume_cape;
   void BeginDump() {dumping_=true;dump_log_.clear();dump_images_.clear();dump_packet_=0;}
   bool DumpTargets(VkCommandBuffer,Error&);
   bool WriteDump(const std::filesystem::path&,Error&);

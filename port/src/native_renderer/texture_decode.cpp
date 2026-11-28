@@ -106,6 +106,7 @@ bool ConvertLinear(graphics::guest::LinearTexture linear, DecodedTexture& out, b
   decoded.mip_levels=linear.mip_levels; decoded.dimension=linear.dimension;
   decoded.guest_format=linear.guest_format; decoded.base_address=linear.base_address;
   decoded.base_size=linear.base_size;
+  decoded.costume_texture=linear.costume_texture;
   decoded.format=replaced ? DXGI_FORMAT_R8G8B8A8_UNORM
                           : MapFormat(static_cast<xenos::TextureFormat>(linear.guest_format)).format;
   uint32_t mapping=1u<<12;
