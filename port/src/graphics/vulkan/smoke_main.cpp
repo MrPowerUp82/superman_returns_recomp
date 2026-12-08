@@ -1,5 +1,7 @@
 #include "frame_loop.h"
-#include "platform/win32_surface.h"
+#include "platform/headless_surface.h"
+#include "platform/smoke_window.h"
+#include "../presentation_pacing.h"
 #include "smoke_options.h"
 #include "triangle.h"
 #include <chrono>
@@ -8,9 +10,21 @@
 #include <iostream>
 using namespace superman_returns::graphics::vulkan;
 namespace {
+std::filesystem::path ExecutablePath() {
+#ifdef _WIN32
+  wchar_t module[32768];
+  const auto length = GetModuleFileNameW(nullptr, module, 32768);
+  if (!length || length >= 32768) return {};
+  return std::filesystem::path(module);
+#else
+  std::error_code error;
+  return std::filesystem::read_symlink("/proc/self/exe", error);
+#endif
+}
+
 int Run(const SmokeOptions &o,
         const std::function<void(const std::string &)> &log) {
-  Win32Window window;
+  SmokeWindow window;
   Context context;
   context.logger = log;
   Error e;
@@ -19,7 +33,8 @@ int Run(const SmokeOptions &o,
     return 1;
   };
   const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME,
-                              VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+                              o.headless ? VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME
+                                         : kSmokeWindowSurfaceExtension};
   if (!context.CreateInstance(extensions, o.validation, e))
     return fail();
   if (o.list) {
@@ -33,21 +48,22 @@ int Run(const SmokeOptions &o,
           " swapchain=" + (d.swapchain ? "yes" : "no"));
     return 0;
   }
-  if (!window.Open(1280, 720, e))
+  const VkExtent2D initial_extent{1280, o.steam_deck ? 800u : 720u};
+  if (!o.headless && !window.Open(initial_extent.width, initial_extent.height, e))
     return fail();
-  auto surface = window.CreateSurface(context, e);
+  auto surface = o.headless ? CreateHeadlessSurface(context, e)
+                            : window.CreateSurface(context, e);
   if (!surface)
     return fail();
   if (!context.OpenDevice(surface, o.uuid, e))
     return fail();
-  wchar_t module[32768];
-  auto length = GetModuleFileNameW(nullptr, module, 32768);
-  if (!length || length >= 32768) {
+  const auto executable = ExecutablePath();
+  if (executable.empty()) {
     e = {"Executable path", VK_ERROR_INITIALIZATION_FAILED,
          "Unable to resolve shader directory"};
     return fail();
   }
-  auto dir = std::filesystem::path(module).parent_path() / "shaders";
+  const auto dir = executable.parent_path() / "shaders";
   std::vector<uint32_t> vs, ps;
   if (!ReadSpirv(dir / "triangle.vert.spv", vs, e) ||
       !ReadSpirv(dir / "triangle.frag.spv", ps, e))
@@ -56,6 +72,7 @@ int Run(const SmokeOptions &o,
   Triangle triangle;
   FrameLoop loop;
   VkExtent2D last{};
+  superman_returns::graphics::PresentationTiming timing;
   auto rebuild = [&](VkExtent2D extent) {
     if (!loop.Retire(context, e))
       return false;
@@ -65,8 +82,25 @@ int Run(const SmokeOptions &o,
     last = extent;
     if (!chain.handle)
       return true;
+    if (o.headless && o.steam_deck &&
+        (chain.choice.extent.width != initial_extent.width ||
+         chain.choice.extent.height != initial_extent.height)) {
+      e = {"Steam Deck smoke test", VK_ERROR_INITIALIZATION_FAILED,
+           "The headless swapchain did not use 1280x800"};
+      return false;
+    }
+    log("swapchain extent=" + std::to_string(chain.choice.extent.width) + "x" +
+        std::to_string(chain.choice.extent.height));
     return triangle.Initialize(context, chain.render_pass, vs, ps, e) &&
            loop.Initialize(context, chain, e);
+  };
+  FrameWork work;
+  work.paint = [&](VkCommandBuffer command, uint32_t) {
+    triangle.Record(command, chain.choice.extent);
+  };
+  work.presentation = [&](uint64_t begin, uint64_t end, VkResult result) {
+    const bool accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+    timing.Record("vulkan-smoke", loop.presented + 1, "real", begin, end, result, accepted);
   };
   auto started = std::chrono::steady_clock::now();
   int phase = 0;
@@ -74,7 +108,7 @@ int Run(const SmokeOptions &o,
   auto restore_at = started;
   bool recreate = true;
   while (true) {
-    auto events = window.PumpEvents();
+    const auto events = o.headless ? WindowEvents{initial_extent, false} : window.PumpEvents();
     if (events.close_requested) {
       if (o.frames && loop.presented < o.frames) {
         e = {"Smoke test", VK_ERROR_INITIALIZATION_FAILED,
@@ -133,12 +167,8 @@ int Run(const SmokeOptions &o,
       window.WaitEvents();
       continue;
     }
-    auto outcome = loop.Draw(
-        context, chain,
-        [&](auto command, auto) {
-          triangle.Record(command, chain.choice.extent);
-        },
-        e);
+    if (o.steam_deck) timing.Wait(30);
+    auto outcome = loop.DrawGame(context, chain, work, e);
     if (outcome == FrameOutcome::kFailed)
       return fail();
     if (outcome == FrameOutcome::kRecreate)
@@ -166,24 +196,13 @@ int Run(const SmokeOptions &o,
           : "Validation not active; no validation-layer claim");
   return context.validation_errors.load() ? 1 : 0;
 }
-} // namespace
-int wmain(int argc, wchar_t **argv) {
-  std::vector<std::string> args;
-  for (int i = 1; i < argc; ++i) {
-    int count = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0,
-                                    nullptr, nullptr);
-    std::string s(count, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, s.data(), count, nullptr,
-                        nullptr);
-    s.pop_back();
-    args.push_back(std::move(s));
-  }
+int RunCommandLine(std::span<const std::string> args) {
   SmokeOptions options;
   std::string error;
   if (!ParseOptions(args, options, error)) {
     std::cerr << error
               << "\nOptions: --list-gpus --gpu-uuid=<32hex> --frames=N "
-                 "--validation --self-test --log-file=<path>\n";
+                 "--validation --self-test --steam-deck --headless --log-file=<path>\n";
     return 2;
   }
   std::ofstream file;
@@ -218,3 +237,26 @@ int wmain(int argc, wchar_t **argv) {
       " exit=" + std::to_string(result));
   return validation_errors ? 1 : result;
 }
+
+}  // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+  std::vector<std::string> args;
+  for (int i = 1; i < argc; ++i) {
+    const int count = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0,
+                                          nullptr, nullptr);
+    if (!count) return 2;
+    std::string arg(count, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, arg.data(), count, nullptr, nullptr);
+    arg.pop_back();
+    args.push_back(std::move(arg));
+  }
+  return RunCommandLine(args);
+}
+#else
+int main(int argc, char** argv) {
+  const std::vector<std::string> args(argv + 1, argv + argc);
+  return RunCommandLine(args);
+}
+#endif

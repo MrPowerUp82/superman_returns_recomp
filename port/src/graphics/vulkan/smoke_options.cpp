@@ -12,6 +12,10 @@ bool ParseOptions(std::span<const std::string> args, SmokeOptions &o,
       o.validation = true;
     else if (a == "--self-test")
       o.self_test = true;
+    else if (a == "--headless")
+      o.headless = true;
+    else if (a == "--steam-deck")
+      o.steam_deck = true;
     else if (a.starts_with("--gpu-uuid=")) {
       o.uuid = a.substr(11);
       if (o.uuid.size() != 32 ||
@@ -44,6 +48,10 @@ bool ParseOptions(std::span<const std::string> args, SmokeOptions &o,
       error = "Unknown option: " + a;
       return false;
     }
+  }
+  if (o.headless && (o.self_test || (!o.frames && !o.list))) {
+    error = "Headless mode requires --frames or --list-gpus and excludes --self-test";
+    return false;
   }
   if (o.self_test) {
     if (!o.frames)

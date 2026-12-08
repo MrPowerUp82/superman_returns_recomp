@@ -10,7 +10,8 @@
 #include "depth_resolve.h"
 #include "composition.h"
 #include "triangle.h"
-#include "platform/win32_surface.h"
+#include "platform/headless_surface.h"
+#include "platform/smoke_window.h"
 #include "../guest/texture_binding_policy.h"
 #include "../../native_renderer/pm4_mirror.h"
 #include "../../native_renderer/game_profile.h"
@@ -277,7 +278,12 @@ void CheckTargetDraws(Context& c,bool record=false,bool merged=false) {
   auto vertex=std::make_shared<shaders::CompiledShader>(),pixel=std::make_shared<shaders::CompiledShader>();pixel->stage=shaders::ShaderStage::kPixel;
   Require(ReadSpirv(std::filesystem::path(SR_TARGET_SHADER_DIR)/"vs.spv",vertex->words,e),e);Require(ReadSpirv(std::filesystem::path(SR_TARGET_SHADER_DIR)/"ps.spv",pixel->words,e),e);
   bool shader_pending=record;
-  if(merged) _putenv_s("SR_VULKAN_CHECK_ALIASES","1");  // read when the renderer is constructed
+  // Read when the renderer is constructed.
+#ifdef _WIN32
+  if (merged) _putenv_s("SR_VULKAN_CHECK_ALIASES", "1");
+#else
+  if (merged) setenv("SR_VULKAN_CHECK_ALIASES", "1", 1);
+#endif
   GameRenderer renderer(c,[&](const guest::ShaderCapture& capture){return shader_pending?shaders::ShaderResult{}:shaders::ShaderResult{shaders::ShaderPoll::ready,capture.vertex?vertex:pixel,{}};});
   auto& targets=record?renderer.Targets():direct_targets;auto& state=record?renderer.Images():direct_state;
   if(record) {Require(renderer.Initialize({},e),e);Require(renderer.BeginSubmission(fixture.command,1,e,merged?fixture.BeginUploads():VK_NULL_HANDLE),e);}
@@ -876,11 +882,19 @@ void BenchmarkDummyDescriptors(Context& c) {
 }
 int main(int argc,char** argv) {
   try {
-    Win32Window window;Context c;Error e;
+    SmokeWindow window;Context c;Error e;
     c.logger=[](const std::string& s){std::cout<<s<<'\n';};
-    const char* extensions[]{VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
-    Require(c.CreateInstance(extensions,true,e),e);Require(window.Open(64,64,e,false),e);
-    auto surface=window.CreateSurface(c,e);Require(bool(surface),e);Require(c.OpenDevice(surface,"",e),e);
+    const bool headless = argc > 1 && std::string_view(argv[1]) == "--headless";
+    if (headless) {
+      --argc;
+      ++argv;
+    }
+    const char* extensions[]{VK_KHR_SURFACE_EXTENSION_NAME,
+        headless ? VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME : kSmokeWindowSurfaceExtension};
+    Require(c.CreateInstance(extensions,true,e),e);
+    if (!headless) Require(window.Open(64,64,e,false),e);
+    auto surface = headless ? CreateHeadlessSurface(c,e) : window.CreateSurface(c,e);
+    Require(bool(surface),e);Require(c.OpenDevice(surface,"",e),e);
     if(argc==2 && std::string(argv[1])=="--texture-updates") {CheckTextureUpdates(c);return c.validation_errors.load()?1:0;}
     if(argc==2 && std::string(argv[1])=="--texture-updates-separated") {CheckTextureUpdates(c,true);return c.validation_errors.load()?1:0;}
     if(argc==2 && std::string(argv[1])=="--targets") {CheckTargetClears(c);return c.validation_errors.load()?1:0;}

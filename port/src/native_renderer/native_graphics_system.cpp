@@ -242,6 +242,9 @@ rex::X_STATUS D3D12NativeGraphicsSystem::SetupPresentation(rex::ui::WindowedAppC
   config.frame_generation.enabled=rex::cvar::Query<bool>("sr_lsfg");
   config.frame_generation.dll=std::filesystem::u8path(rex::cvar::Query<std::string>("sr_lsfg_dll"));
   config.frame_generation.performance=rex::cvar::Query<std::string>("sr_lsfg_mode")=="performance";
+  config.install_packet_sink = [](graphics::vulkan::NativePacketSink sink, std::function<void()> cancel) {
+    return Renderer::Get().InstallPacketSink(std::move(sink), std::move(cancel));
+  };
   provider_=graphics::vulkan::CreateNativeVulkanProvider(std::move(config));
 #else
     REXLOG_ERROR("Native Vulkan unavailable: build with SR_VULKAN_GAME=ON");return X_STATUS_UNSUCCESSFUL;

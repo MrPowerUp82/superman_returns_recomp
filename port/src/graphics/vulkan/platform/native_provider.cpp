@@ -8,25 +8,74 @@
 #include "../vulkan_cache_audit.h"
 #include "../../presentation_pacing.h"
 #include "../../graphics_options_runtime.h"
-#include "../../../native_renderer/native_renderer.h"
 #include "../../../native_renderer/hang_watchdog.h"
 #include "../../../title_benchmark.h"
 #include "../../texture_mods/texture_mods_runtime.h"
+#include <rex/ui/presenter.h>
+#ifdef _WIN32
 #include <rex/ui/surface_win.h>
+#include <windows.h>
+#else
+#include "xcb_surface_factory.h"
+#include <rex/ui/surface_gnulinux.h>
+#endif
 #include <rex/logging.h>
 #include <rex/cvar.h>
 #include <algorithm>
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <chrono>
 #include <thread>
-#include <windows.h>
 namespace superman_returns::graphics::vulkan {
 namespace {
 void Report(const Error& e) {REXLOG_ERROR("native Vulkan: {}: {} (VkResult {})",e.operation,e.message,int(e.result));}
+// The backend selected by SDL owns the platform window. The context only owns
+// the VkSurfaceKHR created from those handles.
+#ifdef _WIN32
+using WindowSurface = rex::ui::Win32HwndSurface;
+constexpr auto kWindowSurfaceType = rex::ui::Surface::kTypeFlag_Win32Hwnd;
+constexpr auto kWindowSurfaceExtension = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+using WindowIdentity = std::pair<HINSTANCE, HWND>;
+
+WindowIdentity WindowId(const WindowSurface& window) {
+  return {window.hinstance(), window.hwnd()};
+}
+
+VkSurfaceKHR CreateWindowSurface(Context& context, const WindowSurface& window, Error& error) {
+  const auto create = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
+      context.Proc()(context.instance, "vkCreateWin32SurfaceKHR"));
+  if (!create) {
+    error = {"Win32 surface", VK_ERROR_EXTENSION_NOT_PRESENT, "vkCreateWin32SurfaceKHR unavailable"};
+    return VK_NULL_HANDLE;
+  }
+  VkWin32SurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+  info.hinstance = window.hinstance();
+  info.hwnd = window.hwnd();
+  VkSurfaceKHR surface = VK_NULL_HANDLE;
+  if (!Check(create(context.instance, &info, nullptr, &surface),
+             "Create SDK window surface", error)) return VK_NULL_HANDLE;
+  return surface;
+}
+#else
+using WindowSurface = rex::ui::XcbWindowSurface;
+constexpr auto kWindowSurfaceType = rex::ui::Surface::kTypeFlag_XcbWindow;
+constexpr auto kWindowSurfaceExtension = VK_KHR_XCB_SURFACE_EXTENSION_NAME;
+using WindowIdentity = std::pair<xcb_connection_t*, xcb_window_t>;
+
+WindowIdentity WindowId(const WindowSurface& window) {
+  return {window.connection(), window.window()};
+}
+
+VkSurfaceKHR CreateWindowSurface(Context& context, const WindowSurface& window, Error& error) {
+  return CreateXcbSurface(context, window.connection(), window.window(), error);
+}
+#endif
+
 // RCDATA 4 is portable SRVPSO metadata. Driver cache bytes stay local/device-bound.
 std::span<const uint8_t> EmbeddedPipelineSeed() {
+#ifdef _WIN32
   const auto module=GetModuleHandleW(nullptr);
   const auto resource=FindResourceW(module,MAKEINTRESOURCEW(4),MAKEINTRESOURCEW(10));
   if(!resource)return {};
@@ -34,6 +83,9 @@ std::span<const uint8_t> EmbeddedPipelineSeed() {
   const auto* data=handle?static_cast<const uint8_t*>(LockResource(handle)):nullptr;
   const auto size=SizeofResource(module,resource);
   return data?std::span<const uint8_t>(data,size):std::span<const uint8_t>{};
+#else
+  return {};
+#endif
 }
 struct HostTexture {
   guest::ResourceId id=0;guest::LinearTexture pixels;
@@ -57,19 +109,22 @@ struct Host {
   uint64_t texture_serial=1000000;bool dummies=false;
   Host(NativeProviderConfig cfg):config(std::move(cfg)) {context.logger=[](const std::string& line){REXLOG_INFO("native Vulkan: {}",line);};}
   ~Host() {ready_game.store(nullptr);immediate.reset();compositor.reset();resources.reset();game.reset();shaders.reset();}
-  bool Initialize(rex::ui::Win32HwndSurface& window,Error& e) {
-    std::array<const char*,2> extensions{VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
-    if(!context.CreateInstance(extensions,config.validation,e)) return false;
-    auto create=reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(context.Proc()(context.instance,"vkCreateWin32SurfaceKHR"));
-    if(!create) {e={"Win32 surface",VK_ERROR_EXTENSION_NOT_PRESENT,"vkCreateWin32SurfaceKHR unavailable"};return false;}
-    VkWin32SurfaceCreateInfoKHR surface_info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};surface_info.hinstance=window.hinstance();surface_info.hwnd=window.hwnd();VkSurfaceKHR surface=VK_NULL_HANDLE;
-    if(!Check(create(context.instance,&surface_info,nullptr,&surface),"Create SDK window surface",e)) return false;
+  bool Initialize(const WindowSurface& window, Error& e) {
+    std::array extensions{VK_KHR_SURFACE_EXTENSION_NAME, kWindowSurfaceExtension};
+    if (!context.CreateInstance(extensions, config.validation, e)) return false;
+    const auto surface = CreateWindowSurface(context, window, e);
+    if (!surface) return false;
     VkPhysicalDeviceFeatures features{};features.shaderSampledImageArrayDynamicIndexing=features.shaderStorageBufferArrayDynamicIndexing=features.independentBlend=features.shaderClipDistance=features.shaderCullDistance=features.robustBufferAccess=VK_TRUE;
     if(!context.OpenDevice(surface,config.gpu_uuid,e,&features,true,config.frame_generation.enabled,config.global_resources)) return false;
     if(!(context.selected.queues[context.graphics_family].flags&VK_QUEUE_COMPUTE_BIT)) {e={"Game queue",VK_ERROR_FEATURE_NOT_PRESENT,"Graphics queue must also support compute resolves"};return false;}
     config.shaders.compiler_workers=2;config.shaders.abi=config.global_resources?shaders::ShaderAbi::kGlobal:shaders::ShaderAbi::kPortable;
     config.shaders.audit_log=[](const std::string& line){REXLOG_INFO("{}",line);};
-    shaders=std::make_unique<shaders::VulkanShaderService>(config.shaders,WindowsShaderProcess());
+#ifdef _WIN32
+    auto shader_process = WindowsShaderProcess();
+#else
+    auto shader_process = LinuxShaderProcess();
+#endif
+    shaders = std::make_unique<shaders::VulkanShaderService>(config.shaders, std::move(shader_process));
     REXLOG_INFO("native Vulkan: {} precompiled shaders from {}",shaders->PrecompiledCount(),config.shaders.library.string());
     if(!shaders->LibraryDiagnostic().empty()) REXLOG_WARN("native Vulkan: pre-shader library unavailable: {}; compiling misses at runtime",shaders->LibraryDiagnostic());
     ShaderLookup lookup=[this](const guest::ShaderCapture& capture) {auto key=shaders->Request(capture.container,capture.vertex?shaders::ShaderStage::kVertex:shaders::ShaderStage::kPixel);return shaders->Poll(key);};
@@ -190,7 +245,7 @@ public:
     if(host_->game) host_->game->StopAsync();
     SetWindowSurfaceFromUIThread(nullptr,nullptr);DisconnectPaintingFromSurfaceFromUIThreadImpl();for(auto& mailbox:mailbox_) mailbox={};}
   bool Initialize() {return InitializeCommonSurfaceIndependent();}
-  rex::ui::Surface::TypeFlags GetSupportedSurfaceTypes() const override {return rex::ui::Surface::kTypeFlag_Win32Hwnd;}
+  rex::ui::Surface::TypeFlags GetSupportedSurfaceTypes() const override {return kWindowSurfaceType;}
   bool CaptureGuestOutput(rex::ui::RawImage& image) override;
   bool Submit(guest::RenderPacket&& packet,std::string& diagnostic) {
     auto* swap=std::get_if<guest::SwapPacket>(&packet);auto gamma=swap?swap->gamma:nullptr;bool gamma_enabled=swap && swap->gamma_enabled;uint64_t source_serial=swap?swap->guest_swap:0;
@@ -220,21 +275,21 @@ public:
 protected:
   SurfacePaintConnectResult ConnectOrReconnectPaintingToSurfaceFromUIThread(rex::ui::Surface& surface,uint32_t width,uint32_t height,bool was_paintable,bool& implicit_vsync) override {
     implicit_vsync=host_->config.vsync;std::lock_guard lock(host_->gpu_mutex);Error e;
-    auto& window=static_cast<rex::ui::Win32HwndSurface&>(surface);
+    const auto& window = static_cast<const WindowSurface&>(surface);
+    const auto window_id = WindowId(window);
     if(!host_->context.device) {
       if(!host_->Initialize(window,e)) {host_->initialization_error=e;Report(e);return SurfacePaintConnectResult::kFailure;}
       host_->initialization_error={};host_->ready_game.store(host_->game.get(),std::memory_order_release);
     }
-    else if(hwnd_ && hwnd_!=window.hwnd()) {
+    else if (window_id_ && *window_id_ != window_id) {
       if(!frames_.Retire(host_->context,e)) {Report(e);return SurfacePaintConnectResult::kFailure;}swapchain_.Destroy();
-      auto create=reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(host_->context.Proc()(host_->context.instance,"vkCreateWin32SurfaceKHR"));
-      VkWin32SurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};info.hinstance=window.hinstance();info.hwnd=window.hwnd();VkSurfaceKHR replacement=VK_NULL_HANDLE;
-      if(!Check(create(host_->context.instance,&info,nullptr,&replacement),"Reconnect SDK window surface",e)) {Report(e);return SurfacePaintConnectResult::kFailure;}
+      const auto replacement = CreateWindowSurface(host_->context, window, e);
+      if (!replacement) {Report(e);return SurfacePaintConnectResult::kFailure;}
       VkBool32 supported=VK_FALSE;auto result=host_->context.f.vkGetPhysicalDeviceSurfaceSupportKHR(host_->context.physical,host_->context.present_family,replacement,&supported);
       if(result!=VK_SUCCESS || !supported) {host_->context.f.vkDestroySurfaceKHR(host_->context.instance,replacement,nullptr);e={"Reconnect surface",result==VK_SUCCESS?VK_ERROR_FEATURE_NOT_PRESENT:result,"Existing presentation queue cannot present on the new window"};Report(e);return SurfacePaintConnectResult::kFailure;}
       host_->context.f.vkDestroySurfaceKHR(host_->context.instance,host_->context.surface,nullptr);host_->context.surface=replacement;
     }
-    hwnd_=window.hwnd();
+    window_id_ = window_id;
     if(was_paintable && swapchain_.handle && requested_extent_.width==width && requested_extent_.height==height) return SurfacePaintConnectResult::kSuccessUnchanged;
     if(!frames_.Retire(host_->context,e) || !swapchain_.Recreate(host_->context,{width,height},host_->config.vsync,e) || !frames_.Initialize(host_->context,swapchain_,e)) {Report(e);swapchain_.Destroy();return SurfacePaintConnectResult::kFailure;}
     generation_policy_.Reset();
@@ -394,7 +449,7 @@ private:
   std::unique_ptr<FrameGenerationSession> generation_;
 #endif
   bool stats_started_=false;std::chrono::steady_clock::time_point stats_time_{};uint64_t stats_real_=0,stats_generated_=0,stats_repeat_=0;
-  Swapchain swapchain_;FrameLoop frames_;VkExtent2D requested_extent_{};HWND hwnd_=nullptr;
+  Swapchain swapchain_;FrameLoop frames_;VkExtent2D requested_extent_{};std::optional<WindowIdentity> window_id_;
 };
 bool Presenter::CaptureGuestOutput(rex::ui::RawImage& output) {
   uint32_t index;GuestOutputProperties properties;auto consumer=ConsumeGuestOutput(index,&properties,nullptr);
@@ -427,7 +482,7 @@ public:
   std::unique_ptr<rex::ui::Presenter> CreatePresenter(rex::ui::Presenter::HostGpuLossCallback loss) override {
     auto presenter=std::make_unique<Presenter>(host_,std::move(loss));if(!presenter->Initialize()) return {};
     auto* pointer=presenter.get();
-    if(!native::Renderer::Get().InstallPacketSink([pointer](guest::RenderPacket&& packet,std::string& error){return pointer->Submit(std::move(packet),error);},[host=host_]{if(host->game) host->game->Cancel();})) {REXLOG_ERROR("native Vulkan: renderer worker already started or packet sink unavailable");return {};}
+    if(!host_->config.install_packet_sink([pointer](guest::RenderPacket&& packet,std::string& error){return pointer->Submit(std::move(packet),error);},[host=host_]{if(host->game) host->game->Cancel();})) {REXLOG_ERROR("native Vulkan: renderer worker already started or packet sink unavailable");return {};}
     return presenter;
   }
   std::unique_ptr<rex::ui::ImmediateDrawer> CreateImmediateDrawer() override {return std::make_unique<Drawer>(host_);}
@@ -436,6 +491,10 @@ private:
 };
 }
 std::unique_ptr<rex::ui::GraphicsProvider> CreateNativeVulkanProvider(NativeProviderConfig config) {
+  if (!config.install_packet_sink) {
+    REXLOG_ERROR("native Vulkan: missing renderer packet sink installer");
+    return {};
+  }
   for(auto& path:{config.shaders.python,config.shaders.script,config.shaders.emitter,config.shaders.common,config.shaders.dxc}) if(!std::filesystem::is_regular_file(path)) {REXLOG_ERROR("native Vulkan: required shader tool missing: {}",path.string());return {};}
   return std::make_unique<Provider>(std::move(config));
 }

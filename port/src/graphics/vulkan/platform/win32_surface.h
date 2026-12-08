@@ -2,13 +2,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include "context.h"
+#include "smoke_window_events.h"
 #include <windows.h>
 namespace superman_returns::graphics::vulkan {
-struct WindowEvents {
-  VkExtent2D extent;
-  bool close_requested;
-};
 class Win32Window {
 public:
   Win32Window() = default;
