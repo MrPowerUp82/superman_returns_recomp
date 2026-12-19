@@ -235,6 +235,32 @@ class Renderer : public NativeFrontend {
     uint64_t buffer_partial_uploads = 0;
     uint64_t gpu_wait_us = 0;
     uint64_t buffer_uploads = 0, buffer_upload_bytes = 0, invalidations = 0, invalidated_bytes = 0;
+    // Diagnostic: ApplyBuffer's new ArmTextureWatch calls -
+    // ns/calls reset every ~10s log window (a rate, not a cumulative total),
+    // to directly measure this new write-side cost rather than inferring it
+    // from aggregate fps.
+    uint64_t buffer_watch_arm_ns = 0, buffer_watch_arm_calls = 0;
+    // Diagnostic: which signal actually fired for each eviction - occupancy
+    // (QueryRegionInfo) vs written-since (TextureWrittenSince). Cumulative
+    // for the process, logged alongside the existing eviction line.
+    uint64_t evicted_textures_occupancy = 0, evicted_textures_written = 0;
+    uint64_t evicted_buffers_occupancy = 0, evicted_buffers_written = 0;
+    // Cumulative for the process. See EvictStaleTrackedBuffers(). Split by
+    // which branch of TrackedBufferEligibleForEviction() fired, same
+    // reason evicted_textures_occupancy/_written are split - to see
+    // directly whether the overdue-suspended fallback is actually
+    // contributing anything, not just assume it from the design.
+    uint64_t evicted_tracked_buffers_written = 0;
+    uint64_t evicted_tracked_buffers_overdue_suspended = 0;
+    // Direct timing of EvictStaleTrackedBuffers()'s whole call (the cheap
+    // per-entry check plus whatever synchronous front_stream_cache_/
+    // buffer_pages_ scrub any evictions in that call triggered) - measured
+    // directly rather than inferred from fps, same reason buffer_watch_
+    // arm_ns was. worst_ns is the single costliest call in the window, not
+    // an average - the stated risk here is a rare spike (many evictions in
+    // one swap), which an average would hide. Reset every ~10s log window.
+    uint64_t tracked_buffer_evict_ns = 0, tracked_buffer_evict_calls = 0;
+    uint64_t tracked_buffer_evict_worst_ns = 0;
     // Per pass (index = g_current_pass): drawn / skipped, and last skip reason.
     uint64_t pass_draws[32] = {};
     uint64_t pass_skips[32] = {};
@@ -566,6 +592,11 @@ class Renderer : public NativeFrontend {
   ID3D12Device* device_ = nullptr;
   // Declared before all resource holders so heaps outlive live and retired buffers.
   D3D12BufferHeapPool buffer_heap_pool_;
+  // Fence-gated: a BufferEntry's pool_allocation is only safe to return to
+  // buffer_heap_pool_'s free list once the GPU is confirmed done with the
+  // range it names, same contract as retired_/pending_texture_retirements_.
+  // Drained alongside retired_ wherever that's already drained.
+  std::vector<std::pair<uint64_t, D3D12BufferHeapPool::Allocation>> pending_pool_reclaims_;
   ID3D12CommandQueue* queue_ = nullptr;
   // Own direct queue (sr_native_own_queue): isolated from the presenter/Xenos.
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> own_queue_;
@@ -1231,8 +1262,24 @@ class Renderer : public NativeFrontend {
   struct BufferEntry {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_GPU_VIRTUAL_ADDRESS gpu_address = 0;
+    // Persistently-mapped CPU pointer to this entry's bytes within
+    // `resource` (a page's shared mapping, offset by pool_allocation.offset,
+    // for a pooled entry; the dedicated resource's own mapping at offset 0
+    // otherwise). Guest content is byte-swapped directly to this address -
+    // see ApplyBuffer. Never unmapped for the resource's lifetime, matching
+    // every upload-heap resource this renderer creates.
+    uint8_t* cpu_pointer = nullptr;
     uint32_t raw_srv = 0;
     uint64_t raw_srv_fence = 0;
+    // Last submission that bound this entry into a draw - same {fence,frame}
+    // two-phase scheme as TextureUse/texture_use_fences_ (last_use_frame is
+    // a placeholder set at bind time; EndFrameAndPresent finalizes it to the
+    // real signaled fence for every entry touched that frame, since the
+    // fence value isn't known until the frame's final Signal() call). Lets
+    // ApplyBuffer's direct CPU-pointer overwrite check D3DTextureCanOverwrite
+    // before reusing cpu_pointer in place, the same hazard textures already
+    // guard against - see buffers_used_this_frame_.
+    uint64_t last_use_fence = 0, last_use_frame = 0;
     uint64_t resource_generation = 0;
     // Incremented after each worker-side upload, including partial writes.
     // This stamps host content, not the lifetime of a guest mesh/instance.
@@ -1240,10 +1287,35 @@ class Renderer : public NativeFrontend {
     uint32_t address = 0, size = 0;
     uint32_t decl = 0, stride = 0, index_format = 0, phase = 0;
     uint32_t reset_index = UINT32_MAX;
+    // ArmTextureWatch(address, size)'s return value, (re-)armed in
+    // ApplyBuffer on every full upload and every partial update - same
+    // field/semantics TextureEntry::watch_seq already uses for redraw
+    // dirty-detection, reused here for eviction (see EvictFreedGuestResources):
+    // a guest write to this range *after* the last time
+    // this entry touched it means someone else's content landed here,
+    // whether or not the guest's physical heap ever freed the address -
+    // the gap QueryRegionInfo occupancy alone structurally cannot see.
+    uint32_t write_watch_seq = 0;
     // Dirty tracking lives on the guest side (TrackedBuffer / BufferPlan).
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    // No D3D12_RESOURCE_STATES field: buffer_heap_pool_ allocations are
+    // upload-heap pages, which stay in D3D12_RESOURCE_STATE_GENERIC_READ
+    // for their whole lifetime - no transitions, so nothing to track.
+    // resource is a ComPtr to whichever resource backs this entry's bytes:
+    // for a pooled entry, a *shared copy* of the owning page's resource
+    // (cheap - just an AddRef; the pool keeps pages alive regardless); for
+    // a dedicated-fallback entry, this entry's own uniquely-owned resource.
+    // {} (page == kNotPooled) unless resource came from buffer_heap_pool_.
+    // Needed to return the range to the pool's free list once this entry's
+    // resource is retired/evicted - see pending_pool_reclaims_.
+    D3D12BufferHeapPool::Allocation pool_allocation;
   };
   std::unordered_map<uint64_t, BufferEntry> buffers_;
+  // Entries bound into a draw this frame (see BindVertexStreams, the index-
+  // buffer bind in ExecDrawIndexedVertices) - duplicates across multiple
+  // draws of the same buffer are harmless, since EndFrameAndPresent's
+  // finalization pass just re-sets the same fence value. Cleared there once
+  // finalized.
+  std::vector<BufferEntry*> buffers_used_this_frame_;
   struct WorkerBufferLookupSlot {
     uint64_t key = 0;
     BufferEntry* entry = nullptr;
@@ -1253,6 +1325,79 @@ class Renderer : public NativeFrontend {
   std::optional<BufferSrvCache> buffer_srv_cache_;
   uint64_t next_buffer_generation_ = 1;
   uint64_t next_buffer_content_version_ = 1;
+  // Ground-truth eviction (see sr_native_guest_memory_eviction) - two
+  // independent signals, both resuming from last key checked rather than
+  // scanning everything at once (not time-sensitive - neither going stale
+  // a little longer, nor an occasional false negative, is a correctness
+  // problem the way a staleness guess would be):
+  // 1. QueryRegionInfo (still_allocated): "is this address occupied by
+  //    anything right now." Takes the guest heap lock per call, so bounded
+  //    to sr_native_guest_memory_eviction_batch entries per cache per
+  //    sweep. Occupancy, not identity - misses the guest freeing an
+  //    address and reusing it for something else without ever telling the
+  //    kernel, which this game does constantly - kept as a safety net,
+  //    not the primary signal.
+  // 2. TextureWrittenSince (written_since): "has anyone written to this
+  //    range since this entry last confirmed itself valid." Reuses the
+  //    write-watch machinery already used for redraw dirty-detection
+  //    (TextureEntry::watch_seq, BufferEntry::write_watch_seq). Pure
+  //    atomic array reads, not the guest heap's lock, so it isn't
+  //    throttled to the same pace - its own cursor, its own much larger
+  //    sr_native_guest_memory_written_batch. Confirmed the dominant signal
+  //    in practice.
+  // Either evicts through the same fence-gated retirement paths used
+  // elsewhere (RetireTexture, buffer_srv_cache_ erase + Retire()).
+  void EvictFreedGuestResources();
+  uint64_t guest_check_texture_cursor_ = 0;
+  uint64_t guest_check_buffer_cursor_ = 0;
+  // Independent cursors for the write-watch sweep (see
+  // EvictFreedGuestResources()) - its own pace
+  // (sr_native_guest_memory_written_batch), decoupled from the occupancy
+  // sweep's heap-lock-limited one above, since TextureWrittenSince() is
+  // pure atomic reads and doesn't need the same small batch.
+  uint64_t guest_check_texture_written_cursor_ = 0;
+  uint64_t guest_check_buffer_written_cursor_ = 0;
+  // Same written-since signal and SweepCache() mechanism as
+  // EvictFreedGuestResources()'s write-watch sweep above, reused for the
+  // front-thread-owned tracked_ map (see sr_native_tracked_buffer_eviction_
+  // batch). Must be called with front_mutex_ already held, from OnSwap -
+  // NOT from EndFrameAndPresent, which runs on the exec side and
+  // self-deadlocks on front_mutex_ in !worker_mode_ (confirmed by
+  // a watchdog trace). Checks a
+  // batch every single swap (cheap - a single atomic read per entry); each
+  // entry it actually evicts is scrubbed from front_stream_cache_/
+  // buffer_pages_ synchronously in that same call, not deferred - a
+  // deferred version of this self-deadlock's sibling bug is a dangling-
+  // pointer window, not a performance one, so the batch above is kept
+  // small instead (see the cvar's own doc comment).
+  void EvictStaleTrackedBuffers();
+  // Shared by EvictStaleTrackedBuffers() and LogTrackedBufferStaleness()'s
+  // stale_now tally, so the diagnostic always previews exactly what
+  // eviction will actually do, never a slightly different approximation of
+  // it. See EvictStaleTrackedBuffers()'s own comment for the two known
+  // gaps in the underlying written-since signal and how each is handled
+  // here, including the watch_churn.suspended overdue-resume fallback
+  // (excluding every suspended entry outright reopens an
+  // unbounded-growth gap for ones that get abandoned mid-suspension and
+  // never looked up again to trigger their own resume check).
+  bool TrackedBufferEligibleForEviction(const TrackedBuffer& t) const;
+  uint64_t guest_check_tracked_buffer_cursor_ = 0;
+  // Diagnostic (see sr_native_guest_memory_heap_log): one whole-heap
+  // QueryRegionInfo walk every ~10s, logging the guest's own total
+  // used/free physical memory - independent of textures_/buffers_, to
+  // tell whether the guest's own footprint stays bounded while our
+  // caches grow (a real eviction bug) or grows right along with them
+  // (no bug - that's just how large this session's guest working set is).
+  void LogGuestPhysicalHeapTotals();
+  // Diagnostic: direct measurement of tracked_/buffer_pages_ growth -
+  // neither has any eviction yet. Also surfaces buffer_pages_'s own
+  // compounding cost (its per-page vectors never shrink).
+  void LogTrackedBufferGrowth();
+  void LogTrackedBufferStaleness();
+  // Diagnostic: OS-reported process memory (working set/private bytes),
+  // ground truth to check every other size estimate in this investigation
+  // against.
+  void LogProcessMemory();
   uint32_t vertex_fetch_[224][4] = {}; // semantic -> SRV, offset, stride, XDK type
   // 64 KB guest page -> tracked buffer keys overlapping it (fast Unlock
   // invalidation, guest side).
@@ -1265,6 +1410,17 @@ class Renderer : public NativeFrontend {
   BufferEntry* ApplyBuffer(uint8_t* base, const BufferPlan& plan,
                                  uint32_t position_sample_offset = UINT32_MAX,
                                  graphics::PositionValueEvidence* position_sample = nullptr);
+  // True if entry.cpu_pointer can be overwritten directly without racing a
+  // still-in-flight GPU read of its current content (same hazard/mechanism
+  // as D3DTextureCanOverwrite, tracked per-entry rather than via a shared
+  // index since BufferEntry has a stable identity).
+  bool BufferSafeToOverwrite(const BufferEntry& entry) const;
+  // Points entry at a fresh pool/dedicated allocation of the same size,
+  // retiring the old one through the usual fence-gated paths, and copies
+  // its current content forward so bytes outside an in-progress partial
+  // update survive. Returns false (entry left untouched) only if the new
+  // allocation fails.
+  bool ReallocateBufferInPlace(BufferEntry& entry);
   // Byte-swaps [begin, end) of the guest buffer into `dst` (host order).
   void SwapBufferRange(uint8_t* base, const BufferEntry& entry, uint32_t begin, uint32_t end,
                        uint8_t* dst);

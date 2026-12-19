@@ -38,6 +38,8 @@
 #include "../sr_settings.h"
 
 #include <dxgi1_4.h>
+#include <psapi.h>
+#include <sysinfoapi.h>
 
 #include <algorithm>
 #include <bit>
@@ -46,6 +48,7 @@
 #include <chrono>
 #include <atomic>
 #include <set>
+#include <unordered_set>
 #include <thread>
 #include <cmath>
 #include <cstdio>
@@ -66,6 +69,7 @@
 #include <rex/runtime.h>
 #include <rex/system/interfaces/graphics.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 
@@ -243,6 +247,156 @@ REXCVAR_DEFINE_BOOL(sr_native_texture_hash_backoff, true, "Superman Returns Nati
 REXCVAR_DEFINE_INT32(sr_native_texture_gamma, 2, "Superman Returns Native",
                      "Xenos gamma textures (fetch sign = GAMMA): 0 = raw, 1 = sRGB views, "
                      "2 = Xenos piecewise-linear curve in the shader (descriptor index bit 31)");
+REXCVAR_DEFINE_BOOL(sr_native_guest_memory_eviction, true, "Superman Returns Native",
+                    "Bound textures_/buffers_ residency by ground truth from the guest's own "
+                    "physical memory heap, not a host-side staleness/budget guess, so a host "
+                    "entry can only ever be evicted once the guest has genuinely abandoned the "
+                    "memory it was built from - recreated from guest memory next time it's "
+                    "needed, same as a cache miss, not lost content. Two signals (see "
+                    "EvictFreedGuestResources()): QueryRegionInfo occupancy (sr_native_guest_"
+                    "memory_eviction_batch, every ~2s) and TextureWrittenSince write-watch "
+                    "(sr_native_guest_memory_written_batch) - the former alone misses the "
+                    "common case of the guest freeing an address and reusing it for something "
+                    "else without ever telling the kernel, which this game does constantly; the "
+                    "latter is the dominant signal in practice. The 360 has "
+                    "only 512MB total, shared CPU+GPU, so the game's own code already frees and "
+                    "reuses its own textures/buffers constantly as it streams through the world "
+                    "- that's the real signal real hardware acts on. Disable instantly (no "
+                    "rebuild) if anything looks wrong.");
+REXCVAR_DEFINE_INT32(sr_native_guest_memory_eviction_batch, 256, "Superman Returns Native",
+                     "sr_native_guest_memory_eviction: max entries checked per cache "
+                     "(textures_/buffers_ separately) per ~2s sweep. QueryRegionInfo takes the "
+                     "guest heap lock per call; checking an entire large cache in one burst "
+                     "caused a visible hitch every ~2s on real hardware (confirmed - the whole "
+                     "point of this cvar). Resumes from the last key checked rather than "
+                     "restarting from the beginning, so a full pass over a cache larger than "
+                     "this batch just takes several sweeps - fine, since an entry sitting "
+                     "unchecked a little longer isn't a correctness problem the way a stale "
+                     "staleness-based guess would be. 0 disables this sweep.");
+REXCVAR_DEFINE_INT32(sr_native_guest_memory_written_batch, 4096, "Superman Returns Native",
+                     "Same shape as sr_native_guest_memory_eviction_batch, but for the separate "
+                     "write-watch sweep (TextureWrittenSince()) instead of the QueryRegionInfo "
+                     "one - its own cursor, its own pace. That check is pure atomic array reads, "
+                     "not the guest heap's lock, so the hitch QueryRegionInfo's batch exists to "
+                     "avoid doesn't apply here; this is the dominant eviction signal in practice, "
+                     "so it defaults much higher - a full lap through a "
+                     "100,000-entry cache takes well under a minute at this batch, every ~2s "
+                     "tick, rather than the many minutes occupancy's own batch alone would need. "
+                     "This mechanism was confirmed stutter-free in testing at a lower batch value; "
+                     "this specific batch value raised from there is not yet confirmed on "
+                     "hardware - watch for a hitch the same way sr_native_guest_memory_"
+                     "eviction_batch's own tuning once did, and lower it if one appears. 0 "
+                     "disables this sweep.");
+REXCVAR_DEFINE_INT32(sr_native_tracked_buffer_eviction_batch, 256, "Superman Returns Native",
+                     "Entries checked per Renderer::OnSwap call (every swap, not every ~2s like "
+                     "the two batches above) by EvictStaleTrackedBuffers() - the same written-"
+                     "since signal and SweepCache() mechanism as sr_native_guest_memory_written_"
+                     "batch, reused for the front-thread-owned tracked_ map instead of the "
+                     "worker-owned textures_/buffers_. Must run from OnSwap, not "
+                     "EndFrameAndPresent - tracked_/buffer_pages_/front_stream_cache_ are front_"
+                     "mutex_-guarded, and EndFrameAndPresent runs on the exec side, where that "
+                     "self-deadlocks in !worker_mode_. "
+                     "256/swap at ~60fps is ~15,360 checks/sec, comfortably above the worst "
+                     "insertion rate measured so far (~977/sec); each "
+                     "check itself is a single atomic read, cheap enough to run every swap rather "
+                     "than batched every ~2s. The eviction that check feeds is NOT equally cheap, "
+                     "though: every evicted entry scrubs all 34,816 front_stream_cache_ slots and "
+                     "its buffer_pages_ page vectors synchronously, in the same call, to avoid a "
+                     "use-after-free window (see EvictStaleTrackedBuffers()'s comment - an earlier "
+                     "deferred-cleanup version of this had exactly that bug). This batch is kept "
+                     "much smaller than sr_native_guest_memory_written_batch specifically so the "
+                     "worst case - an entire batch going stale in one swap - stays a bounded, "
+                     "one-time cost (256 * 34,816 ~= 8.9M pointer comparisons) rather than scaling "
+                     "with a much larger batch. Not yet confirmed on hardware; lower it if a hitch "
+                     "appears, same tuning process as the other two batches. 0 disables this "
+                     "sweep.");
+REXCVAR_DEFINE_BOOL(sr_native_guest_memory_heap_log, true, "Superman Returns Native",
+                    "Diagnostic: every ~10s, walk the guest's whole physical heap once "
+                    "(QueryRegionInfo region by region, same call sr_native_guest_memory_"
+                    "eviction uses per cached entry - see guest_memory_diagnostics.cpp's "
+                    "LogPhysicalSpace for the same walk triggered by large/failed guest "
+                    "allocations) and log aggregate used/free bytes. Added because "
+                    "sr_native_guest_memory_eviction_batch=4096 (16x the default 256) measured "
+                    "almost no change in how often entries actually evict (still single digits "
+                    "over a whole session), which rules out eviction-sweep "
+                    "throughput as the bottleneck: QueryRegionInfo keeps reporting nearly every "
+                    "cached address as still allocated, no matter how many more of them get "
+                    "checked per tick. This walk answers the open question directly: does the "
+                    "guest's own total physical-heap usage stay bounded while our cache keeps "
+                    "growing (meaning the guest really is freeing memory we're failing to "
+                    "notice), or does the guest's own usage climb right alongside our cache "
+                    "(meaning this session's guest working set genuinely is this large, and "
+                    "there's no eviction bug here to fix). Logging only; doesn't evict or "
+                    "change behavior.");
+REXCVAR_DEFINE_BOOL(sr_native_tracked_buffer_growth_log, true, "Superman Returns Native",
+                    "Diagnostic: every ~10s, log tracked_/buffer_pages_/front_stream_cache_ "
+                    "size and eviction-cost stats (see LogTrackedBufferGrowth()). Unlike "
+                    "LogTrackedBufferStaleness() below, this has no sample-count cvar to shrink "
+                    "its own walk, since buffer_pages_/front_stream_cache_ are summarized in "
+                    "full each tick - this is the only way to turn that walk off without a "
+                    "rebuild. Logging only; doesn't evict or change behavior.");
+REXCVAR_DEFINE_INT32(sr_native_guest_memory_region_log_sample, 1000, "Superman Returns Native",
+                     "LogTrackedBufferStaleness(): max tracked_ entries sampled per ~10s tick. "
+                     "Always samples from the start of the map (not a resuming cursor like "
+                     "eviction - this is a snapshot, not a sweep).");
+REXCVAR_DEFINE_INT32(sr_native_vram_exit_margin_mb, 128, "Superman Returns Native",
+                     "The resident texture/vertex/index-buffer caches have no eviction policy "
+                     "and grow for the life of the process, eventually exhausting VRAM - which "
+                     "takes down the whole compositor, not just the game, needing a hard power "
+                     "cycle to recover. Once local VRAM usage comes within this many MB of the "
+                     "driver-reported budget (queried live via QueryVideoMemoryInfo, not a fixed "
+                     "number), exit the process cleanly before the driver actually runs out (0 "
+                     "disables this check). Same clean-exit path also fires immediately on an "
+                     "actual D3D12 device-removed event, instead of leaving the process hung. "
+                     "Kept as a backstop even with sr_native_guest_memory_eviction on, in case "
+                     "something about it is still wrong.");
+REXCVAR_DEFINE_INT32(sr_native_sysmem_exit_margin_mb, 128, "Superman Returns Native",
+                     "Same backstop as sr_native_vram_exit_margin_mb, but for the NON_LOCAL "
+                     "DXGI memory segment (logged as 'sysmem') instead of LOCAL ('vram'). "
+                     "buffer_heap_pool_'s pages are D3D12_HEAP_TYPE_UPLOAD resources, which "
+                     "report under NON_LOCAL on this platform - so the still-open buffers_ "
+                     "cache-growth leak shows up here, not in the vram check "
+                     "above, which never looks at this segment at all. Without this, that leak "
+                     "could run sysmem to exhaustion and get the process killed uncleanly "
+                     "instead of exiting gracefully (0 disables this check).");
+REXCVAR_DEFINE_INT32(sr_native_host_memory_exit_margin_mb, 128, "Superman Returns Native",
+                     "Same backstop as sr_native_vram_exit_margin_mb/sr_native_sysmem_exit_"
+                     "margin_mb, but for plain host (CPU-side) memory instead of either DXGI "
+                     "segment - tracked_/buffer_pages_ live in ordinary process heap, invisible "
+                     "to both of those checks entirely, so without this one a plain-CPU-heap "
+                     "leak - this one, or any other, now or found later - has no backstop at "
+                     "all and could run the whole "
+                     "system out of memory instead of exiting gracefully. Checked against "
+                     "GlobalMemoryStatusEx's ullAvailPhys - current system-wide available "
+                     "physical memory, queried live every ~2s, not a fixed total - rather than "
+                     "this process's own usage against an assumed total, since this platform's "
+                     "unified memory means the GPU-side segments above and this process's own "
+                     "heap draw from the same physical pool; watching what's actually still free "
+                     "accounts for both without trying to separately re-derive how much of the "
+                     "machine's RAM those checks have already claimed. 0 disables this check.");
+REXCVAR_DEFINE_INT32(sr_native_srv_heap_warn_remaining, 2048, "Superman Returns Native",
+                     "Warn once (not a behavior change, no clean exit) when the SRV descriptor "
+                     "heap's remaining capacity - (kSrvAllocLimit - srv_heap_next_) fresh slots "
+                     "never yet used, plus whatever's currently sitting in the retired/reusable "
+                     "list - drops below this many. AllocateDescriptor() (descriptor_recycling.h) "
+                     "silently returns index 0 if this is ever fully exhausted - no error, no "
+                     "log, just two resources quietly aliasing the same descriptor (likely visual "
+                     "corruption, not a crash). Not observed happening in any test so far - "
+                     "the longest session tested (~15.5 min) never used more "
+                     "than 7,847 of 32,762 total slots, with the retired list still in the "
+                     "thousands - but buffers_/textures_'s own population keeps growing slowly "
+                     "for as long as a session runs, and this is the only "
+                     "warning before that ever silently goes wrong. 0 disables.");
+REXCVAR_DEFINE_INT32(sr_native_sampler_heap_warn_remaining, 128, "Superman Returns Native",
+                     "Same warning as sr_native_srv_heap_warn_remaining, for the sampler "
+                     "descriptor heap (kSamplerHeapSize=2048) instead of the SRV one - "
+                     "sampler_heap_next_ has no retired/reuse list at all, so remaining capacity "
+                     "is just kSamplerHeapSize - sampler_heap_next_. Much lower practical risk - "
+                     "samplers_ is bounded by the finite number of distinct filter/wrap/etc "
+                     "states the game actually uses, not by anything that grows with play "
+                     "session length - but this value was previously never logged anywhere at "
+                     "all, so there was no way to confirm that from a log before now. 0 "
+                     "disables.");
 REXCVAR_DEFINE_BOOL(sr_native_worker, true, "Superman Returns Native",
                     "Record D3D12 commands on a worker thread (guest threads only capture state; "
                     "requires sr_native_pm4_mirror)");
@@ -393,8 +547,6 @@ REXCVAR_DEFINE_BOOL(sr_native_debug_disable_driver_shader_cache, false, "Superma
 REXCVAR_DEFINE_BOOL(sr_native_pipeline_cache, true, "Superman Returns Native",
                     "Precompile the known pipelines at startup and record new ones "
                     "(superman_returns_pipelines.bin) against shader-compilation stutter");
-REXCVAR_DEFINE_BOOL(sr_native_buffer_heap_pool, true, "Superman Returns Native",
-                    "Place native vertex/index buffers in shared heaps to reduce allocation stalls");
 REXCVAR_DEFINE_INT32(sr_native_shadow_pcf_mode, 0, "Superman Returns Native",
                      "Debug: shadow atlas PCF at shadow_quality > 1 (0 = kernel on the host texel "
                      "grid, 1 = EXP-038 guest-texel kernel)");
@@ -1307,6 +1459,17 @@ void Renderer::ShutdownWorker() {
 
 bool PackShaderLookup(uint64_t hash, bool vertex, const void** data, size_t* size);
 
+// Logs, flushes, and exits the process immediately rather than leaving it
+// hung on a dead/dying D3D12 device - the whole Steam Deck compositor
+// otherwise goes unresponsive and needs a hard power cycle. Called on an
+// actual device-removed event, and proactively as VRAM usage nears the
+// driver-reported budget (sr_native_vram_exit_margin_mb).
+static void ExitGracefully(const std::string& reason) {
+  REXLOG_ERROR("native: {}; exiting cleanly rather than risking a compositor-wide hang", reason);
+  rex::FlushLogging();
+  ExitProcess(1);
+}
+
 bool Renderer::EnsureInitialized() {
   if (initialized_) {
     return true;
@@ -1477,9 +1640,7 @@ bool Renderer::EnsureInitialized() {
       Sleep(1000);
       HRESULT reason = device->GetDeviceRemovedReason();
       if (reason != S_OK) {
-        REXLOG_ERROR("native: D3D12 DEVICE REMOVED, reason {:08X}", uint32_t(reason));
-        rex::FlushLogging();
-        return;
+        ExitGracefully(fmt::format("D3D12 DEVICE REMOVED, reason {:08X}", uint32_t(reason)));
       }
     }
   }).detach();
@@ -2274,6 +2435,15 @@ bool Renderer::BeginFrame() {
   retired_.erase(std::remove_if(retired_.begin(), retired_.end(),
                                 [completed](const auto& r) { return r.first <= completed; }),
                  retired_.end());
+  // Only now is it safe to let buffer_heap_pool_ reuse these ranges - the
+  // GPU is confirmed done with whatever last referenced them.
+  for (auto& [fence_value, allocation] : pending_pool_reclaims_) {
+    if (fence_value <= completed) buffer_heap_pool_.Free(allocation);
+  }
+  pending_pool_reclaims_.erase(
+      std::remove_if(pending_pool_reclaims_.begin(), pending_pool_reclaims_.end(),
+                     [completed](const auto& r) { return r.first <= completed; }),
+      pending_pool_reclaims_.end());
   frame_open_ = true;
   graphics_frame_request_=graphics::SharedGraphicsOptions()->Snapshot();
   post_vertex_projection_valid_=post_vertex_camera_conflict_=false;
@@ -3973,6 +4143,423 @@ void Renderer::RetireTexture(ComPtr<ID3D12Resource> resource,uint32_t srv) {
   } else {
     Retire(std::move(resource));RetireSrvIndex(srv);
   }
+}
+
+// Cursor-resuming, batch-capped sweep shared by both the occupancy and the
+// written-since passes below, and by both caches (textures_ and buffers_,
+// same std::unordered_map<uint64_t, ...> shape). Resumes from the last key
+// checked rather than a saved iterator (insertion-triggered rehashing could
+// invalidate one between sweeps) and re-finds that key fresh each call, so
+// it's safe to run multiple independent sweeps (their own cursor, own
+// batch) over the same cache without any sequencing care between them
+// beyond "one completes before the next starts."
+template <typename Map, typename ShouldEvict, typename OnEvict>
+static uint64_t SweepCache(Map& cache, uint64_t& cursor, uint64_t batch,
+                           ShouldEvict&& should_evict, OnEvict&& on_evict) {
+  if (!batch || cache.empty()) return 0;
+  auto it = cache.find(cursor);
+  if (it == cache.end()) it = cache.begin();
+  uint64_t evicted = 0;
+  for (uint64_t checked = 0; checked < batch && checked < cache.size(); ++checked) {
+    if (should_evict(it->second)) {
+      it = on_evict(it);
+      ++evicted;
+    } else {
+      ++it;
+    }
+    if (cache.empty()) break;
+    if (it == cache.end()) it = cache.begin();
+  }
+  cursor = cache.empty() ? 0 : it->first;
+  return evicted;
+}
+
+void Renderer::EvictFreedGuestResources() {
+  if (!REXCVAR_GET(sr_native_guest_memory_eviction)) return;
+  auto* heap = REX_KERNEL_MEMORY()->GetPhysicalHeap();
+  if (!heap) return;
+  // Ground truth, not a guess: an address the guest has already freed is
+  // exactly what real Xbox 360 hardware would have reclaimed by now.
+  // QueryRegionInfo takes the guest heap lock per call - checking an entire
+  // large cache in one burst caused a visible hitch every ~2s on real
+  // hardware, so this stays on the small, proven-safe batch.
+  const auto still_allocated = [heap](uint32_t address) {
+    rex::memory::HeapAllocationInfo info{};
+    return heap->QueryRegionInfo(address, &info) && info.state;
+  };
+  // Occupancy alone misses the dominant case on this game:
+  // the guest reuses an address for a *different* logical object without
+  // ever freeing/reallocating it at the kernel level, so still_allocated()
+  // stays true the entire time. TextureWrittenSince() asks a different,
+  // complementary question using the same write-watch machinery already
+  // used for redraw dirty-detection (TextureEntry::watch_seq, BufferEntry::
+  // write_watch_seq - both (re-)armed on every legitimate self-touch, see
+  // their declarations): has *anyone* written to this range since this
+  // entry last confirmed itself valid - whether or not the guest's own
+  // heap ever considered the address freed. Unlike still_allocated(), this
+  // is pure atomic array reads - no heap lock, no mutex - so it runs as
+  // its own sweep with its own, much larger batch rather than sharing
+  // occupancy's conservative one (confirmed dominant and non-trivial
+  // throughput-limited when both shared one batch: written evictions
+  // vastly outpaced occupancy's, but the shared small batch still let the
+  // cache outgrow total eviction by ~300x over one short test).
+  const auto written_since = [&](uint32_t address, uint32_t size, uint32_t watch_seq) {
+    // page_write_seq_ is only allocated when texture_watch_ is true (see
+    // BeginCmd) - every other caller of TextureWrittenSince guards the
+    // same way, so this must too.
+    return texture_watch_ && size != 0 && TextureWrittenSince(address, size, watch_seq);
+  };
+  const uint64_t occupancy_batch =
+      uint64_t(std::max(0, REXCVAR_GET(sr_native_guest_memory_eviction_batch)));
+  // written_since() would return false for every entry anyway (no signal
+  // without the watch) - skip both written-since sweeps outright rather
+  // than iterate a batch for nothing every ~2s.
+  const uint64_t written_batch = texture_watch_
+      ? uint64_t(std::max(0, REXCVAR_GET(sr_native_guest_memory_written_batch)))
+      : 0;
+
+  auto retire_texture_entry = [&](auto it) {
+    RetireTexture(it->second.resource, it->second.srv_index);
+    return textures_.erase(it);
+  };
+  auto retire_buffer_entry = [&](auto it) {
+    BufferEntry& entry = it->second;
+    // Mirrors the "needs a new resource" branch in ApplyBuffer (the only
+    // other place a BufferEntry's resource is replaced/dropped), plus the
+    // one thing that branch doesn't need: worker_buffer_lookup_ caches a
+    // raw BufferEntry* per key for fast re-lookup, and is never told about
+    // an erase that happens outside ApplyBuffer.
+    if (buffer_srv_cache_) {
+      if (auto lease = buffer_srv_cache_->Erase(entry.resource_generation)) {
+        RetireSrvIndex(lease->index);
+      }
+    }
+    // Pooled entries only hold a shared copy of their page's resource - the
+    // page itself (not this ComPtr) is what the pending reclaim below
+    // protects until the fence confirms no in-flight reader still needs
+    // these bytes; the ComPtr can drop right away. A dedicated-fallback
+    // entry uniquely owns its resource, same as every other fence-gated
+    // retirement in this renderer.
+    if (entry.pool_allocation.page != D3D12BufferHeapPool::kNotPooled) {
+      pending_pool_reclaims_.emplace_back(next_fence_value_, entry.pool_allocation);
+    } else if (entry.resource) {
+      Retire(entry.resource);
+    }
+    const size_t lookup_index = size_t((it->first ^ (it->first >> 32)) &
+                                       (kWorkerBufferLookupCount - 1));
+    WorkerBufferLookupSlot& slot = worker_buffer_lookup_[lookup_index];
+    if (slot.key == it->first) slot = {};
+    return buffers_.erase(it);
+  };
+
+  uint64_t evicted_textures = 0;
+  evicted_textures += SweepCache(textures_, guest_check_texture_cursor_, occupancy_batch,
+      [&](TextureEntry& e) {
+        if (!e.guest_base) return false;
+        if (!still_allocated(e.guest_base)) { ++stats_.evicted_textures_occupancy; return true; }
+        return false;
+      },
+      retire_texture_entry);
+  evicted_textures += SweepCache(textures_, guest_check_texture_written_cursor_, written_batch,
+      [&](TextureEntry& e) {
+        if (!e.guest_base) return false;
+        if (written_since(e.guest_base, e.guest_size, e.watch_seq)) {
+          ++stats_.evicted_textures_written;
+          return true;
+        }
+        return false;
+      },
+      retire_texture_entry);
+
+  uint64_t evicted_buffers = 0;
+  evicted_buffers += SweepCache(buffers_, guest_check_buffer_cursor_, occupancy_batch,
+      [&](BufferEntry& e) {
+        if (!e.address) return false;
+        if (!still_allocated(e.address)) { ++stats_.evicted_buffers_occupancy; return true; }
+        return false;
+      },
+      retire_buffer_entry);
+  evicted_buffers += SweepCache(buffers_, guest_check_buffer_written_cursor_, written_batch,
+      [&](BufferEntry& e) {
+        if (!e.address) return false;
+        if (written_since(e.address, e.size, e.write_watch_seq)) {
+          ++stats_.evicted_buffers_written;
+          return true;
+        }
+        return false;
+      },
+      retire_buffer_entry);
+
+  if (evicted_textures || evicted_buffers) {
+    REXLOG_INFO("native: guest memory eviction textures={} (occupancy={} written={}) "
+                "buffers={} (occupancy={} written={})",
+                evicted_textures, stats_.evicted_textures_occupancy, stats_.evicted_textures_written,
+                evicted_buffers, stats_.evicted_buffers_occupancy, stats_.evicted_buffers_written);
+  }
+}
+
+// Two known gaps in the written-since signal, both handled here:
+// 1. Entries that never got a write-watch armed at all (PlanBuffer's
+//    kHashedBufferMax/SmallBufferHashEveryUse check, SR_NATIVE_SMALL_
+//    BUFFER_HASH_EVERY_USE - off by default) have no eviction signal and
+//    are never evicted. t.watched stays false for these, so the check
+//    below already excludes them correctly. Measured 0% of entries in
+//    testing; not a guarantee for every game state.
+// 2. t.watch_churn.suspended (BufferWatchChurnPolicy, ON by default) -
+//    once a small, watched buffer false-alarms 8 times in a row (shares a
+//    page with bytes something else rewrites every frame), its watch
+//    stops being re-armed for a while and it's hashed every use instead.
+//    t.watched is NOT reset to false when this happens, and the page it
+//    shares keeps getting written by its neighbor regardless - so
+//    TextureWrittenSince(t.address, t.size, t.watch_seq) would read true
+//    almost immediately and stay true for the whole suspension window,
+//    even though the buffer is being used every single frame.
+//
+//    Simply excluding every suspended entry isn't right either, though:
+//    RefreshTrackedBuffer only ever checks BufferWatchChurnPolicy::
+//    ShouldResume() (and so only ever un-suspends an entry) when something
+//    looks that key up again. An entry that becomes suspended and is then
+//    genuinely abandoned - nothing ever calls PlanBuffer with its key
+//    again - would stay "suspended" forever and so would never become
+//    eligible again, reopening an unbounded-growth gap for exactly the
+//    entries that went through this path. Instead: a suspended entry
+//    becomes eligible once front_frame_ has passed its own resume_frame
+//    (the frame ShouldResume() would have un-suspended it, had anything
+//    asked) - if that deadline has come and gone with nobody checking,
+//    nothing is using this entry, which is its own honest abandonment
+//    signal, independent of TextureWrittenSince. A still-live buffer that
+//    happens to be used less often than its current retry window could
+//    rarely be evicted-and-reinserted a little early this way - same
+//    "wasted work, not corruption" cost as case 2 itself, not a new risk.
+bool Renderer::TrackedBufferEligibleForEviction(const TrackedBuffer& t) const {
+  // page_write_seq_ is only allocated when texture_watch_ is true (see
+  // BeginCmd) - every other caller of TextureWrittenSince guards the same
+  // way (see EvictFreedGuestResources()'s written_since lambda), so this
+  // must too. t.watched can only be true if texture_watch_ was already
+  // true at insert time, and texture_watch_ is set once at process start
+  // and never changes again - so this is unreachable today, but kept for
+  // the same reason every other call site keeps it: cheap, and correct
+  // regardless of whether that invariant still holds after some future
+  // change.
+  if (!texture_watch_ || !t.watched || !t.address || !t.size) return false;
+  if (t.watch_churn.suspended) return front_frame_ >= t.watch_churn.resume_frame;
+  return TextureWrittenSince(t.address, t.size, t.watch_seq);
+}
+
+// Caller must already hold front_mutex_ - call from OnSwap, never from
+// EndFrameAndPresent (see this function's declaration in native_renderer.h
+// for why). Same SweepCache() mechanism as EvictFreedGuestResources()
+// above, for tracked_ instead of textures_/buffers_, with eligibility
+// decided by TrackedBufferEligibleForEviction() above.
+//
+// Unlike EvictFreedGuestResources()'s two-batch split, the front_stream_
+// cache_/buffer_pages_ scrub below runs synchronously inside on_evict, not
+// on its own deferred cadence - a TrackedBuffer is freed the instant
+// tracked_.erase() runs, so any deferral leaves a window where a cache
+// slot or page vector holds a pointer to already-freed memory, which is a
+// genuine use-after-free the moment something dereferences it, not just a
+// stale read. (An earlier version of this function deferred the scrub by
+// ~2s for throughput - caught in review before it shipped, not from a
+// test.) sr_native_tracked_buffer_eviction_batch's
+// default is kept small specifically so the worst case here - an entire
+// batch going stale in one swap, scrubbing all 34,816 front_stream_cache_
+// slots per evicted entry - stays cheap.
+void Renderer::EvictStaleTrackedBuffers() {
+  if (!REXCVAR_GET(sr_native_guest_memory_eviction)) return;
+  // TrackedBufferEligibleForEviction() would return false for every entry
+  // anyway (no signal without the watch) - skip the sweep outright rather
+  // than iterate a batch for nothing every single swap.
+  if (!texture_watch_) return;
+  const uint64_t batch =
+      uint64_t(std::max(0, REXCVAR_GET(sr_native_tracked_buffer_eviction_batch)));
+  if (!batch || tracked_.empty()) return;
+
+  // Cumulative count is logged periodically by LogTrackedBufferGrowth()
+  // instead of here - this runs every swap, so logging every call that
+  // evicts anything would flood the log once eviction ramps up.
+  const auto started = std::chrono::steady_clock::now();
+  SweepCache(tracked_, guest_check_tracked_buffer_cursor_, batch,
+      [&](TrackedBuffer& t) { return TrackedBufferEligibleForEviction(t); },
+      [&](auto it) {
+        TrackedBuffer* t = &it->second;
+        const uint32_t a = t->address & 0x1FFFFFFF;
+        const uint32_t first_page = a >> 16;
+        const uint32_t last_page = (a + t->size - 1) >> 16;
+        for (uint32_t page = first_page; page <= last_page; ++page) {
+          auto pit = buffer_pages_.find(page);
+          if (pit == buffer_pages_.end()) continue;
+          auto& vec = pit->second;
+          vec.erase(std::remove(vec.begin(), vec.end(), t), vec.end());
+          if (vec.empty()) buffer_pages_.erase(pit);
+        }
+        for (auto& set : front_stream_cache_) {
+          for (auto& slot : set) {
+            if (slot.tracked == t) slot.tracked = nullptr;
+          }
+        }
+        if (t->watch_churn.suspended) ++stats_.evicted_tracked_buffers_overdue_suspended;
+        else ++stats_.evicted_tracked_buffers_written;
+        return tracked_.erase(it);
+      });
+  const uint64_t elapsed_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - started).count());
+  stats_.tracked_buffer_evict_ns += elapsed_ns;
+  ++stats_.tracked_buffer_evict_calls;
+  stats_.tracked_buffer_evict_worst_ns = std::max(stats_.tracked_buffer_evict_worst_ns, elapsed_ns);
+}
+
+// Diagnostic: every other
+// number in this investigation is our own internal accounting - container
+// sizes, DXGI vram/sysmem budget figures - never the actual OS-reported
+// process memory. tracked_'s growth in particular lives in plain CPU heap,
+// invisible to the vram/sysmem figures entirely. K32GetProcessMemoryInfo is
+// exported by kernel32.dll directly since Vista, so this needs no new link
+// dependency (psapi.h is header-only here). Ground truth to check our own
+// estimates against, and to catch anything growing that we haven't found.
+void Renderer::LogProcessMemory() {
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  pmc.cb = sizeof(pmc);
+  if (!K32GetProcessMemoryInfo(GetCurrentProcess(),
+                               reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+    return;
+  }
+  // PrivateUsage reads 0 under Wine - Wine's
+  // K32GetProcessMemoryInfo doesn't populate it. PagefileUsage is a
+  // different field entirely (committed virtual memory backed by the page
+  // file, not a measure of physical usage), logged here only as a second
+  // guess at something Wine might implement when PrivateUsage doesn't -
+  // if it's also 0, working_set/peak_working_set remain the only usable
+  // fields from this call under Proton.
+  REXLOG_INFO("native: process memory working_set={} MB private_bytes={} MB peak_working_set={} MB "
+              "pagefile_usage={} MB peak_pagefile_usage={} MB",
+              pmc.WorkingSetSize >> 20, pmc.PrivateUsage >> 20, pmc.PeakWorkingSetSize >> 20,
+              pmc.PagefileUsage >> 20, pmc.PeakPagefileUsage >> 20);
+}
+
+void Renderer::LogGuestPhysicalHeapTotals() {
+  if (!REXCVAR_GET(sr_native_guest_memory_heap_log)) return;
+  auto* heap = REX_KERNEL_MEMORY()->GetPhysicalHeap();
+  if (!heap) return;
+  // Same walk as guest_memory_diagnostics.cpp's LogPhysicalSpace (triggered
+  // there only by large/failed allocations) - ground truth for the guest's
+  // own total physical-memory usage, independent of our textures_/buffers_
+  // caches entirely. QueryRegionInfo takes the guest heap lock per region;
+  // this runs once per ~10s, not per cached entry, so it's a single linear
+  // pass over however many regions the guest heap currently has, not
+  // scaled by how large our own caches have grown.
+  uint64_t free_bytes = 0;
+  uint32_t largest_free = 0, regions = 0;
+  for (uint64_t address = heap->heap_base(), end = address + heap->heap_size();
+       address < end;) {
+    rex::memory::HeapAllocationInfo info{};
+    if (!heap->QueryRegionInfo(uint32_t(address), &info) || !info.region_size) break;
+    const uint64_t next = uint64_t(info.base_address) + info.region_size;
+    if (next <= address) break;
+    ++regions;
+    if (!info.state) {
+      const auto bytes = uint32_t(std::min(next, end) - address);
+      free_bytes += bytes;
+      largest_free = std::max(largest_free, bytes);
+    }
+    address = next;
+  }
+  const uint64_t total = heap->heap_size();
+  REXLOG_INFO("native: guest physical heap used={} MB free={} MB largest_free={} MB "
+              "total={} MB regions={}",
+              (total - free_bytes) >> 20, free_bytes >> 20, largest_free >> 20,
+              total >> 20, regions);
+}
+
+
+// Diagnostic: measures
+// tracked_/buffer_pages_ growth directly (now bounded by
+// EvictStaleTrackedBuffers(), see evicted= below - originally added when
+// neither had any eviction yet, to measure the pre-fix growth rate).
+// Surfaces buffer_pages_'s own compounding cost too: its per-page vectors
+// were push_back-only before eviction started pruning them, so
+// InvalidateGuestRange's scan of a hot page got slower over the session
+// independent of memory growth - watch max_page_vector here to confirm
+// that's actually staying bounded now, not just tracked_'s total size.
+// Also censuses front_stream_cache_ - the thing eviction has to keep safe
+// - to watch how many entries stay cache-reachable at any moment
+// (sizeof(TrackedBuffer)-only estimate; excludes the heap allocation
+// behind each entry's `clean` vector, so this is a lower bound).
+// Caller must already hold front_mutex_ - called from OnSwap, not from
+// EndFrameAndPresent (see OnSwap's call site for why).
+void Renderer::LogTrackedBufferGrowth() {
+  if (!REXCVAR_GET(sr_native_tracked_buffer_growth_log)) return;
+  size_t page_pointers = 0, max_page_vector = 0;
+  for (const auto& [page, vec] : buffer_pages_) {
+    page_pointers += vec.size();
+    max_page_vector = std::max(max_page_vector, vec.size());
+  }
+  size_t cache_live_slots = 0;
+  std::unordered_set<const TrackedBuffer*> cache_distinct;
+  for (const auto& set : front_stream_cache_) {
+    for (const auto& slot : set) {
+      if (slot.tracked) {
+        ++cache_live_slots;
+        cache_distinct.insert(slot.tracked);
+      }
+    }
+  }
+  const uint64_t approx_kb = (tracked_.size() * sizeof(TrackedBuffer)) >> 10;
+  const uint64_t evicted_total =
+      stats_.evicted_tracked_buffers_written + stats_.evicted_tracked_buffers_overdue_suspended;
+  REXLOG_INFO("native: tracked_ size={} (~{} KB, sizeof={}) evicted={} (written={} overdue_"
+              "suspended={}) buffer_pages_ pages={} pointers={} max_page_vector={} "
+              "front_stream_cache_ live_slots={}/{} distinct={}",
+              tracked_.size(), approx_kb, sizeof(TrackedBuffer), evicted_total,
+              stats_.evicted_tracked_buffers_written, stats_.evicted_tracked_buffers_overdue_suspended,
+              buffer_pages_.size(), page_pointers, max_page_vector, cache_live_slots,
+              kFrontStreamSetCount * 2 * 17, cache_distinct.size());
+  REXLOG_INFO("native: tracked_ evict calls={} ns={} ({:.3f} us/call avg) worst={} us",
+              stats_.tracked_buffer_evict_calls, stats_.tracked_buffer_evict_ns,
+              stats_.tracked_buffer_evict_calls
+                  ? double(stats_.tracked_buffer_evict_ns) / double(stats_.tracked_buffer_evict_calls) / 1000.0
+                  : 0.0,
+              stats_.tracked_buffer_evict_worst_ns / 1000);
+  stats_.tracked_buffer_evict_ns = stats_.tracked_buffer_evict_calls = stats_.tracked_buffer_evict_worst_ns = 0;
+}
+
+// Diagnostic (tracked-buffer-eviction branch): samples tracked_ for staleness,
+// same idea as the eviction sweep itself. stale_now uses the exact same
+// TrackedBufferEligibleForEviction() predicate
+// EvictStaleTrackedBuffers() sweeps with, so this is a direct preview of
+// real eviction eligibility, not a separate approximation of it. watched
+// shows how much of tracked_ the underlying signal even covers - small,
+// frequently-hashed buffers skip the watch entirely (PlanBuffer's
+// kHashedBufferMax/SmallBufferHashEveryUse check) and are never eligible,
+// watched or not. suspended shows how many are mid-false-alarm-cycle
+// (BufferWatchChurnPolicy) - informational; TrackedBufferEligibleForEviction()
+// already accounts for it correctly either way.
+// Caller must already hold front_mutex_ - see LogTrackedBufferGrowth().
+void Renderer::LogTrackedBufferStaleness() {
+  if (!texture_watch_) return;
+  const uint64_t sample =
+      uint64_t(std::max(0, REXCVAR_GET(sr_native_guest_memory_region_log_sample)));
+  if (!sample) return;
+  uint32_t sampled = 0, watched = 0, suspended = 0, suspended_overdue = 0, stale_now = 0;
+  for (auto it = tracked_.begin(); it != tracked_.end() && sampled < sample; ++it) {
+    ++sampled;
+    const auto& t = it->second;
+    if (!t.watched) continue;
+    ++watched;
+    if (t.watch_churn.suspended) {
+      ++suspended;
+      if (front_frame_ >= t.watch_churn.resume_frame) ++suspended_overdue;
+    }
+    // Same predicate EvictStaleTrackedBuffers() actually sweeps with, so
+    // this always previews real eviction eligibility (including the
+    // overdue-resume case for suspended entries), never a diverging
+    // approximation of it.
+    if (TrackedBufferEligibleForEviction(t)) ++stale_now;
+  }
+  REXLOG_INFO("native: tracked_ staleness sampled={} watched={} ({:.1f}%) suspended={} ({:.1f}% of "
+              "watched, {} overdue) stale_now={} ({:.1f}% of watched)",
+              sampled, watched, sampled ? 100.0 * watched / sampled : 0.0,
+              suspended, watched ? 100.0 * suspended / watched : 0.0, suspended_overdue,
+              stale_now, watched ? 100.0 * stale_now / watched : 0.0);
 }
 
 std::pair<uint32_t, uint32_t> Renderer::OnPhysicalWrite(void* context, uint32_t start,
@@ -5702,12 +6289,60 @@ void Renderer::VertexRange::Resolve() {
   }
 }
 
+bool Renderer::BufferSafeToOverwrite(const BufferEntry& entry) const {
+  // last_use_fence==0 means nothing has ever bound this entry into a draw
+  // (e.g. an index buffer only ever reached via ExecDrawIndexedVertices's
+  // quads path, which substitutes a generated buffer instead and never
+  // binds this one) - there's no in-flight GPU read to race against, so
+  // overwriting in place is trivially safe. D3DTextureCanOverwrite itself
+  // would otherwise treat a zero fence as unsafe, forcing a pointless
+  // reallocation on every single update for an entry that's never read.
+  if (!entry.last_use_fence) return true;
+  return D3DTextureCanOverwrite(entry.last_use_fence, fence_->GetCompletedValue(), next_fence_value_);
+}
+
+bool Renderer::ReallocateBufferInPlace(BufferEntry& entry) {
+  Microsoft::WRL::ComPtr<ID3D12Resource> new_resource;
+  uint8_t* new_cpu = nullptr;
+  D3D12_GPU_VIRTUAL_ADDRESS new_gpu = 0;
+  D3D12BufferHeapPool::Allocation new_allocation;
+  const uint64_t aligned_size = (uint64_t(entry.size) + 15) & ~uint64_t(15);
+  if (FAILED(buffer_heap_pool_.AllocateOrDedicated(device_, aligned_size, new_resource, new_cpu,
+                                                   new_gpu, new_allocation))) {
+    return false;
+  }
+  std::memcpy(new_cpu, entry.cpu_pointer, entry.size);
+  // Same retirement/reset bookkeeping ApplyBuffer's own !reuse branch does
+  // when swapping an entry onto a new resource - see its comments.
+  if (buffer_srv_cache_) {
+    if (auto lease = buffer_srv_cache_->Erase(entry.resource_generation)) RetireSrvIndex(lease->index);
+  }
+  if (entry.pool_allocation.page != D3D12BufferHeapPool::kNotPooled) {
+    pending_pool_reclaims_.emplace_back(next_fence_value_, entry.pool_allocation);
+  } else if (entry.resource) {
+    Retire(entry.resource);
+  }
+  entry.resource = std::move(new_resource);
+  entry.cpu_pointer = new_cpu;
+  entry.gpu_address = new_gpu;
+  entry.pool_allocation = new_allocation;
+  entry.raw_srv = 0;
+  entry.raw_srv_fence = 0;
+  // Nothing has read this fresh allocation yet - the old fence value is
+  // meaningless here and would otherwise make BufferSafeToOverwrite treat
+  // it as still unsafe (forcing a further pointless reallocation) if
+  // ApplyBuffer is called again on this same entry before it's next bound.
+  entry.last_use_fence = 0;
+  entry.last_use_frame = 0;
+  entry.resource_generation = next_buffer_generation_++;
+  return true;
+}
+
 // Worker: executes a guest-side buffer plan. Planned bytes were captured with
 // the command, so SwapBufferRange reads them instead of live guest memory.
 Renderer::BufferEntry* Renderer::ApplyBuffer(
     uint8_t* base, const BufferPlan& plan, uint32_t position_sample_offset,
     graphics::PositionValueEvidence* position_sample) {
-  thread_local std::vector<uint8_t> scratch;
   BufferEntry* existing = nullptr;
   WorkerBufferLookupSlot* lookup_slot = nullptr;
   if (plan.action != 2) {
@@ -5728,22 +6363,40 @@ Renderer::BufferEntry* Renderer::ApplyBuffer(
       }
     }
   }
+  thread_local std::vector<uint8_t> scratch;
   if (existing) {
     BufferEntry& entry = *existing;
     if (plan.action == 1 && plan.end > plan.begin) {
+      // entry.cpu_pointer is write-combined upload-heap memory: swapping
+      // (SwapVertexElements does an in-place std::reverse; the index path
+      // reads back what it just wrote) straight into it would read back
+      // from WC memory, which is extremely slow. Swap into cached scratch
+      // first, then one write-only memcpy into the WC destination - same
+      // reason the full-buffer path below never swaps in place either.
       uint32_t b = plan.begin, e = plan.end;
-      UploadAlloc upload;
-      if (!Upload(e - b, 16, upload)) return nullptr;
+      // The renderer runs up to kFramesInFlight frames of CPU work ahead of
+      // GPU completion - an in-place overwrite here would race a still-
+      // in-flight draw that's reading this same cpu_pointer from an earlier
+      // frame. Reallocate first if that's not yet safe (same check the
+      // full-reupload path below uses); bytes outside [b, e) must survive,
+      // so a failed reallocation just drops this update rather than risk
+      // writing into memory the GPU may still be reading.
+      if (!BufferSafeToOverwrite(entry) && !ReallocateBufferInPlace(entry)) return &entry;
       scratch.resize(e - b);
       SwapBufferRange(base, entry, b, e, scratch.data());
-      std::memcpy(upload.cpu, scratch.data(), e - b);
-      Transition(entry.resource.Get(), entry.state, D3D12_RESOURCE_STATE_COPY_DEST);
-      command_list_->CopyBufferRegion(entry.resource.Get(), b, upload.resource, upload.offset,
-                                      e - b);
-      Transition(entry.resource.Get(), entry.state,
-                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
-                     D3D12_RESOURCE_STATE_INDEX_BUFFER |
-                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      std::memcpy(entry.cpu_pointer + b, scratch.data(), e - b);
+      // Re-arm on every legitimate self-touch, same reasoning as
+      // RefreshTrackedBuffer's own re-arming: resets the "written since"
+      // clock so this update doesn't make itself look stale at the next
+      // eviction check (see write_watch_seq's declaration). Guard with
+      // texture_watch_ like every other ArmTextureWatch call site -
+      // page_write_seq_ isn't allocated at all when it's false.
+      if (texture_watch_) {
+        CpuTimer arm_timer(stats_.buffer_watch_arm_ns, true);
+        entry.write_watch_seq = ArmTextureWatch(entry.address, entry.size);
+        arm_timer.Stop();
+        ++stats_.buffer_watch_arm_calls;
+      }
       entry.content_version = next_buffer_content_version_++;
       ++stats_.buffer_partial_uploads;
       stats_.buffer_upload_bytes += e - b;
@@ -5755,14 +6408,14 @@ Renderer::BufferEntry* Renderer::ApplyBuffer(
   if (!size || size > (64u << 20)) {
     return nullptr;
   }
-  UploadAlloc upload;
-  if (!Upload(size, 16, upload)) {
-    return nullptr;
-  }
   ++stats_.buffer_uploads;
   stats_.buffer_upload_bytes += size;
   BufferEntry& entry = buffers_[plan.key];
-  bool reuse = entry.resource && entry.size == size;
+  // The whole buffer is about to be rewritten regardless, so unlike the
+  // partial-update path above there's no content to carry forward - an
+  // unsafe-to-overwrite entry just falls into the !reuse branch below and
+  // gets a fresh allocation the same way a size change already does.
+  bool reuse = entry.cpu_pointer && entry.size == size && BufferSafeToOverwrite(entry);
   entry.address = address;
   entry.size = size;
   entry.decl = plan.decl;
@@ -5770,9 +6423,61 @@ Renderer::BufferEntry* Renderer::ApplyBuffer(
   entry.index_format = plan.format;
   entry.phase = plan.phase;
   entry.reset_index = plan.reset_index;
+  // Arm/re-arm unconditionally, reuse or not - both paths are about to
+  // write fresh guest content into this entry, which counts as this
+  // entry's own legitimate touch (see write_watch_seq's declaration).
+  // Guard with texture_watch_ like every other ArmTextureWatch call site -
+  // page_write_seq_ isn't allocated at all when it's false.
+  if (texture_watch_) {
+    CpuTimer arm_timer(stats_.buffer_watch_arm_ns, true);
+    entry.write_watch_seq = ArmTextureWatch(address, size);
+    arm_timer.Stop();
+    ++stats_.buffer_watch_arm_calls;
+  }
   uint32_t index_format = plan.format, stride = plan.stride, phase = plan.phase;
-  // Byte-swap in cached CPU memory: the upload heap is write-combined, and
-  // reading it back (as an in-place swap does) is extremely slow.
+  if (!reuse) {
+    if(buffer_srv_cache_) {
+      if(auto lease=buffer_srv_cache_->Erase(entry.resource_generation)) {
+        RetireSrvIndex(lease->index);
+        if(StreamDetailProfiling()) ++stream_detail_timings.cache_invalidated;
+      }
+    }
+    // Pooled entries only hold a *shared* copy of their page's resource
+    // (the pool itself keeps the page alive) - Retire() would be
+    // redundant bookkeeping for a reference that was never the resource's
+    // last one. Dedicated-fallback entries uniquely own theirs, same as
+    // every other resource retirement here.
+    if (entry.pool_allocation.page != D3D12BufferHeapPool::kNotPooled) {
+      pending_pool_reclaims_.emplace_back(next_fence_value_, entry.pool_allocation);
+      entry.pool_allocation = {};
+      entry.resource.Reset();
+    } else if (entry.resource) {
+      Retire(entry.resource);
+    }
+    entry.cpu_pointer = nullptr;
+    const uint64_t aligned_size = (uint64_t(size) + 15) & ~uint64_t(15);
+    const HRESULT hr = buffer_heap_pool_.AllocateOrDedicated(
+        device_, aligned_size, entry.resource, entry.cpu_pointer, entry.gpu_address,
+        entry.pool_allocation);
+    if (FAILED(hr)) {
+      const size_t lookup_index = size_t((plan.key ^ (plan.key >> 32)) &
+                                         (kWorkerBufferLookupCount - 1));
+      auto& slot = worker_buffer_lookup_[lookup_index];
+      if (slot.entry && slot.key == plan.key) slot = {};
+      buffers_.erase(plan.key);
+      return nullptr;
+    }
+    entry.raw_srv = 0;
+    entry.raw_srv_fence = 0;
+    // Track generation even without the optional SRV cache so RT diagnostics
+    // can distinguish new host allocations from reused guest addresses.
+    entry.resource_generation = next_buffer_generation_++;
+  }
+  // Byte-swap in cached CPU memory: entry.cpu_pointer is write-combined
+  // upload-heap memory, and swapping in place (SwapVertexElements'
+  // std::reverse, or the index path's read-back) would read it back -
+  // extremely slow. One write-only memcpy at the end is the only touch of
+  // that WC memory.
   scratch.resize(size);
   if (index_format & 3) {
     SwapBufferRange(base, entry, 0, size, scratch.data());
@@ -5783,69 +6488,7 @@ Renderer::BufferEntry* Renderer::ApplyBuffer(
     uint32_t end = stride && size >= phase ? size - ((size - phase) % stride) : phase;
     if (end > phase) SwapBufferRange(base, entry, phase, end, scratch.data() + phase);
   }
-  std::memcpy(upload.cpu, scratch.data(), size);
-  if (!reuse) {
-    if(buffer_srv_cache_) {
-      if(auto lease=buffer_srv_cache_->Erase(entry.resource_generation)) {
-        RetireSrvIndex(lease->index);
-        if(StreamDetailProfiling()) ++stream_detail_timings.cache_invalidated;
-      }
-    }
-    if (entry.resource) Retire(entry.resource);
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = (size + 15) & ~15u;
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    entry.state = D3D12_RESOURCE_STATE_COPY_DEST;
-    const bool profile_creation = StreamDetailProfiling();
-    const auto creation_start = profile_creation ? std::chrono::steady_clock::now() :
-        std::chrono::steady_clock::time_point{};
-    HRESULT creation_hr;
-    if (REXCVAR_GET(sr_native_buffer_heap_pool)) {
-      const HRESULT previous_failure = buffer_heap_pool_.failure();
-      creation_hr = buffer_heap_pool_.CreateOrCommitted(device_, desc, entry.state, entry.resource);
-      if (SUCCEEDED(previous_failure) && FAILED(buffer_heap_pool_.failure()))
-        REXLOG_WARN("native buffer heap pool disabled after allocation failure {:08X}; using committed buffers",
-            uint32_t(buffer_heap_pool_.failure()));
-    } else {
-      creation_hr = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-          entry.state, nullptr, IID_PPV_ARGS(&entry.resource));
-    }
-    if (profile_creation) {
-      const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now() - creation_start).count();
-      stream_detail_timings.buffer_create_ns += ns;
-      ++stream_detail_timings.buffer_creates;
-      stream_detail_timings.buffer_create_max_ns = std::max(stream_detail_timings.buffer_create_max_ns, ns);
-      if (ns >= 2000000) REXLOG_INFO("native buffer allocation spike: bytes={} ms={:.3f}", size, ns / 1000000.0);
-    }
-    if (FAILED(creation_hr)) {
-      const size_t lookup_index = size_t((plan.key ^ (plan.key >> 32)) &
-                                         (kWorkerBufferLookupCount - 1));
-      auto& slot = worker_buffer_lookup_[lookup_index];
-      if (slot.entry && slot.key == plan.key) slot = {};
-      buffers_.erase(plan.key);
-      return nullptr;
-    }
-    entry.gpu_address = entry.resource->GetGPUVirtualAddress();
-    entry.raw_srv = 0;
-    entry.raw_srv_fence = 0;
-    // Track generation even without the optional SRV cache so RT diagnostics
-    // can distinguish new host allocations from reused guest addresses.
-    entry.resource_generation = next_buffer_generation_++;
-  } else {
-    Transition(entry.resource.Get(), entry.state, D3D12_RESOURCE_STATE_COPY_DEST);
-  }
-  command_list_->CopyBufferRegion(entry.resource.Get(), 0, upload.resource, upload.offset, size);
-  Transition(entry.resource.Get(), entry.state,
-             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
-             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  std::memcpy(entry.cpu_pointer, scratch.data(), size);
   entry.content_version = next_buffer_content_version_++;
   const size_t lookup_index = size_t((plan.key ^ (plan.key >> 32)) &
                                      (kWorkerBufferLookupCount - 1));
@@ -5853,6 +6496,8 @@ Renderer::BufferEntry* Renderer::ApplyBuffer(
   slot.key = plan.key;
   slot.entry = &entry;
   if (position_sample && position_sample_offset != UINT32_MAX) {
+    // Reads from scratch (cached), not entry.cpu_pointer (WC) - same
+    // read-back cost reasoning as the swap above.
     *position_sample = graphics::DecodeHostFloat3(
         std::span<const uint8_t>(scratch.data(), scratch.size()), position_sample_offset);
   }
@@ -6393,6 +7038,11 @@ bool Renderer::BindVertexStreams(uint8_t* base, const WorkBatch& batch, const Wo
       ok = false;
       continue;
     }
+    // Record this draw as a GPU reader of vb's current bytes - see
+    // BufferEntry::last_use_fence and EndFrameAndPresent's finalization
+    // pass (same two-phase scheme as texture_use_fences_).
+    vb->last_use_frame = frame_count_;
+    buffers_used_this_frame_.push_back(vb);
     {
     CpuTimer timer(timings.ia_ns,detail);
     D3D12_VERTEX_BUFFER_VIEW view{vb->gpu_address + sp.offset, sp.size,
@@ -6438,7 +7088,14 @@ bool Renderer::BindVertexStreams(uint8_t* base, const WorkBatch& batch, const Wo
       srv.Format = DXGI_FORMAT_R32_TYPELESS;
       srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
       srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      srv.Buffer.NumElements = UINT(entry.resource->GetDesc().Width / 4);
+      // entry.resource may now be a whole shared pool page (16MB) rather
+      // than a resource sized to this buffer alone, so the view must be
+      // scoped to this entry's own byte range within it - GetDesc().Width
+      // would describe the page, not this buffer, for a pooled entry.
+      srv.Buffer.FirstElement = entry.pool_allocation.page != D3D12BufferHeapPool::kNotPooled
+                                     ? entry.pool_allocation.offset / 4
+                                     : 0;
+      srv.Buffer.NumElements = UINT((entry.size + 3) / 4);
       srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
       device_->CreateShaderResourceView(entry.resource.Get(), &srv,
           provider_->OffsetViewDescriptor(srv_heap_->GetCPUDescriptorHandleForHeapStart(), entry.raw_srv));
@@ -6743,7 +7400,7 @@ void Renderer::ExecDrawIndexedVertices(uint8_t* base, const WorkBatch& batch,
   // Buffers first (planned uploads must happen even for skipped draws).
   const uint32_t surface_before = surface_probe_ ? surface_sequence_.total_draws() : 0;
   bool streams_ok = BindVertexStreams(base, batch, cmd);
-  const BufferEntry* ib = cmd.has_index ? ApplyBuffer(base, cmd.index) : nullptr;
+  BufferEntry* ib = cmd.has_index ? ApplyBuffer(base, cmd.index) : nullptr;
   dlss_draw_count_ = index_count;
   const bool prepared = dev && index_count && PrepareDraw(base, dev, prim, topology, quads, cut);
   const uint32_t quad_indices = cmd.u[5];  // expanded triangle indices of an indexed quad list
@@ -6786,6 +7443,11 @@ void Renderer::ExecDrawIndexedVertices(uint8_t* base, const WorkBatch& batch,
     ++stats_.pass_draws[g_current_pass & 31];
     return;
   }
+  // Only this (non-quads) branch actually binds ib - the quads branch above
+  // substitutes a generated index buffer instead, so ib isn't read by the
+  // GPU there and shouldn't be marked used (see BufferEntry::last_use_fence).
+  ib->last_use_frame = frame_count_;
+  buffers_used_this_frame_.push_back(ib);
   D3D12_INDEX_BUFFER_VIEW ibv{ib->gpu_address, cmd.index_size,
                               cmd.index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
   command_list_->IASetIndexBuffer(&ibv);
@@ -7895,6 +8557,9 @@ void Renderer::EndFrameAndPresent(uint32_t front_buffer_address) {
   // Cover SlotCache draws and debug submissions recorded after their lookup.
   for(auto& [index,use]:texture_use_fences_)
     if(use.frame==frame_count_) use.fence=next_fence_value_;
+  for (BufferEntry* b : buffers_used_this_frame_)
+    if (b->last_use_frame == frame_count_) b->last_use_fence = next_fence_value_;
+  buffers_used_this_frame_.clear();
   for(auto& [resource,srv]:pending_texture_retirements_) {
     Retire(std::move(resource));RetireSrvIndex(srv);
   }
@@ -8114,6 +8779,25 @@ void Renderer::EndFrameAndPresent(uint32_t front_buffer_address) {
   static double last_buffer_log = 0;
   if (compat::BenchElapsedMs() - last_buffer_log > 2000) {
     last_buffer_log = compat::BenchElapsedMs();
+    EvictFreedGuestResources();
+    static double last_region_log = 0;
+    if (compat::BenchElapsedMs() - last_region_log > 10000) {
+      last_region_log = compat::BenchElapsedMs();
+      LogProcessMemory();
+      LogGuestPhysicalHeapTotals();
+      // Diagnostic: write_seq_ is the whole session's
+      // guest-write-watch-trigger count, context for how much churn the
+      // mechanism above is actually observing. buffer_watch_arm_* resets
+      // here (a per-window rate, not a cumulative total) to directly show
+      // the new ArmTextureWatch cost from ApplyBuffer, not inferred from fps.
+      REXLOG_INFO("native: write_seq={} buffer_watch_arm calls={} ns={} ({:.3f} us/call avg)",
+                  write_seq_.load(std::memory_order_relaxed),
+                  stats_.buffer_watch_arm_calls, stats_.buffer_watch_arm_ns,
+                  stats_.buffer_watch_arm_calls
+                      ? double(stats_.buffer_watch_arm_ns) / double(stats_.buffer_watch_arm_calls) / 1000.0
+                      : 0.0);
+      stats_.buffer_watch_arm_ns = stats_.buffer_watch_arm_calls = 0;
+    }
     REXLOG_INFO("native: buffers uploads {} partial {} ({} MB) invalidations {} ({} MB) live {}",
                 stats_.buffer_uploads, stats_.buffer_partial_uploads,
                 stats_.buffer_upload_bytes >> 20, front_invalidations_.load(),
@@ -8155,13 +8839,89 @@ void Renderer::EndFrameAndPresent(uint32_t front_buffer_address) {
         adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
         adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal);
       }
+      // The resident texture/buffer caches have no eviction policy (see
+      // sr_native_vram_exit_margin_mb) and grow for the life of the process.
+      // Bail out cleanly once usage gets close to the live driver-reported
+      // budget, rather than letting the driver actually exhaust VRAM - that
+      // takes the whole compositor down, not just the game.
+      const int32_t exit_margin_mb = REXCVAR_GET(sr_native_vram_exit_margin_mb);
+      if (adapter && exit_margin_mb > 0 &&
+          local.CurrentUsage + (uint64_t(exit_margin_mb) << 20) >= local.Budget) {
+        ExitGracefully(fmt::format("vram {} MB within {} MB of budget {} MB",
+                                    local.CurrentUsage >> 20, exit_margin_mb,
+                                    local.Budget >> 20));
+      }
+      // buffer_heap_pool_'s pages are upload-heap resources, which land in
+      // NON_LOCAL ('sysmem'), not LOCAL ('vram') - the check above never
+      // sees them. Without this, the still-open buffers_ cache-growth leak
+      // has no backstop at all and could run sysmem to
+      // exhaustion for an uncontrolled OOM instead of exiting cleanly.
+      // nonlocal.Budget can legitimately report 0 on a driver/platform
+      // that doesn't populate this segment - skip the check rather than
+      // let that read as "already over budget".
+      const int32_t sysmem_exit_margin_mb = REXCVAR_GET(sr_native_sysmem_exit_margin_mb);
+      if (adapter && sysmem_exit_margin_mb > 0 && nonlocal.Budget > 0 &&
+          nonlocal.CurrentUsage + (uint64_t(sysmem_exit_margin_mb) << 20) >= nonlocal.Budget) {
+        ExitGracefully(fmt::format("sysmem {} MB within {} MB of budget {} MB",
+                                    nonlocal.CurrentUsage >> 20, sysmem_exit_margin_mb,
+                                    nonlocal.Budget >> 20));
+      }
+      // Neither check above sees plain host heap at all - tracked_/
+      // buffer_pages_ live there, invisible to both DXGI
+      // segments. Checked against system-wide available physical memory,
+      // not this process's own usage against an assumed total: on this
+      // platform's unified memory, the GPU segments above and this
+      // process's heap draw from the same physical pool, so watching
+      // what's actually still free accounts for both without needing to
+      // separately re-derive how much they've already claimed.
+      const int32_t host_exit_margin_mb = REXCVAR_GET(sr_native_host_memory_exit_margin_mb);
+      MEMORYSTATUSEX mem_status{};
+      mem_status.dwLength = sizeof(mem_status);
+      if (GlobalMemoryStatusEx(&mem_status)) {
+        if (host_exit_margin_mb > 0 &&
+            mem_status.ullAvailPhys <= (uint64_t(host_exit_margin_mb) << 20)) {
+          ExitGracefully(fmt::format("host memory {} MB available, within {} MB margin",
+                                      mem_status.ullAvailPhys >> 20, host_exit_margin_mb));
+        }
+        REXLOG_INFO("native: host memory available={} MB / total={} MB",
+                    mem_status.ullAvailPhys >> 20, mem_status.ullTotalPhys >> 20);
+      }
+      // See sr_native_srv_heap_warn_remaining's own comment: AllocateDescriptor()
+      // silently hands out index 0 on exhaustion, no error, no log - warn well
+      // before that, once, rather than never noticing until something aliases.
+      const int32_t srv_warn_remaining = REXCVAR_GET(sr_native_srv_heap_warn_remaining);
+      const uint32_t srv_remaining =
+          uint32_t(kSrvAllocLimit - std::min(srv_heap_next_, kSrvAllocLimit)) +
+          uint32_t(retired_srvs_.size());
+      static bool srv_heap_warned = false;
+      if (!srv_heap_warned && srv_warn_remaining > 0 &&
+          srv_remaining <= uint32_t(srv_warn_remaining)) {
+        srv_heap_warned = true;
+        REXLOG_WARN("native: SRV descriptor heap down to {} remaining slots (fresh {} + "
+                    "retired {}) of {} total - AllocateDescriptor() silently aliases "
+                    "descriptor 0 if this reaches 0, with no further warning",
+                    srv_remaining, kSrvAllocLimit - std::min(srv_heap_next_, kSrvAllocLimit),
+                    retired_srvs_.size(), kSrvAllocLimit);
+      }
+      const int32_t sampler_warn_remaining = REXCVAR_GET(sr_native_sampler_heap_warn_remaining);
+      const uint32_t sampler_remaining =
+          uint32_t(kSamplerHeapSize - std::min(sampler_heap_next_, kSamplerHeapSize));
+      static bool sampler_heap_warned = false;
+      if (!sampler_heap_warned && sampler_warn_remaining > 0 &&
+          sampler_remaining <= uint32_t(sampler_warn_remaining)) {
+        sampler_heap_warned = true;
+        REXLOG_WARN("native: sampler descriptor heap down to {} remaining slots of {} total "
+                    "(no reuse list - every distinct sampler state costs one permanently) - "
+                    "falls back to descriptor 0 with no further warning if this reaches 0",
+                    sampler_remaining, kSamplerHeapSize);
+      }
       REXLOG_INFO("native: vram {} MB / budget {} MB, sysmem {} MB | textures {} resolves {} "
-                  "surfaces {} buffers {} retired {} srv_next {} free_srvs {} rtv_next {} upload_peak {} KB "
-                  "overflow_pages {}",
+                  "surfaces {} buffers {} retired {} srv_next {} free_srvs {} rtv_next {} "
+                  "sampler_next {} upload_peak {} KB overflow_pages {}",
                   local.CurrentUsage >> 20, local.Budget >> 20, nonlocal.CurrentUsage >> 20,
                   textures_.size(), resolve_textures_.size(), surfaces_.size(), buffers_.size(),
                   retired_.size(), srv_heap_next_, retired_srvs_.size(), rtv_heap_next_,
-                  upload_peak_ >> 10, overflow_pages_created_);
+                  sampler_heap_next_, upload_peak_ >> 10, overflow_pages_created_);
     }
     REXLOG_INFO("native: EDRAM reinterpretations {} over {} frames", stats_.edram_reinterprets, frame_count_);
     REXLOG_INFO("native: texture usage masked_draws={} skipped_slot_preparations={}",
@@ -9122,10 +9882,10 @@ void Renderer::WorkerMain() {
               REXLOG_INFO("native CPU stream totals (120 swaps): calls={} streams={} ia_binds={} missing={} failed_calls={} dynamic_streams={} srv_created={} srv_reused={} srv_failed={} declaration_reads={} attributes={} metadata_writes={} action0={} action1={} action2={} action_other={}",d.calls,d.streams,d.ia_binds,d.missing,d.failed_calls,d.dynamic_streams,d.srv_created,d.srv_reused,d.srv_failed,d.declaration_reads,d.attributes,d.metadata_writes,d.actions[0],d.actions[1],d.actions[2],d.actions[3]);
               REXLOG_INFO("native buffer caches interval: lookup_hits={} map_lookups={} srv_retained_hits={} srv_same_fence_hits={} evicted={} invalidated={} live={}",d.buffer_lookup_hits,d.buffer_lookup_maps,d.srv_retained_hits,d.srv_same_fence_hits,d.cache_evicted,d.cache_invalidated,buffer_srv_cache_?buffer_srv_cache_->size():0);
               REXLOG_INFO("native buffer allocation (120 swaps): calls={} ms_per_frame={:.3f} max_ms={:.3f}",d.buffer_creates,d.buffer_create_ns/120000000.0,d.buffer_create_max_ns/1000000.0);
-              REXLOG_INFO("native buffer heap pool: requested={} active={} heaps={} reserved_mb={} placed={} oversized_fallbacks={} failure_fallbacks={} failure={:08X}",
-                  REXCVAR_GET(sr_native_buffer_heap_pool),REXCVAR_GET(sr_native_buffer_heap_pool)&&SUCCEEDED(buffer_heap_pool_.failure()),
+              REXLOG_INFO("native buffer heap pool: pages={} reserved_mb={} placed={} freed={} pending_reclaims={} dedicated_fallbacks={} failure={:08X}",
                   buffer_heap_pool_.pages(),buffer_heap_pool_.pages()*16,buffer_heap_pool_.placed(),
-                  buffer_heap_pool_.oversized_fallbacks(),buffer_heap_pool_.failure_fallbacks(),uint32_t(buffer_heap_pool_.failure()));
+                  buffer_heap_pool_.freed(),pending_pool_reclaims_.size(),
+                  buffer_heap_pool_.dedicated_fallbacks(),uint32_t(buffer_heap_pool_.failure()));
               stream_detail_timings={};
             }
             p.execute_ns=p.prepare_ns=p.constants_ns=p.streams_ns=p.swaps=0;
@@ -9725,6 +10485,19 @@ void Renderer::OnSwap(uint8_t* base, uint32_t front_buffer_texture, uint64_t swa
     cur_.gamma=std::move(gamma);
   }
   EndCmd(base);
+  // tracked_/buffer_pages_/front_stream_cache_ are front-thread-owned and
+  // front_mutex_-guarded; touch them here, under the lock this function
+  // already holds, rather than from EndFrameAndPresent - that runs via
+  // Execute()/ExecOnSwap() on the *exec* side, which in non-worker_mode_
+  // is this same thread still inside EndCmd's synchronous Execute() call
+  // above, so re-locking front_mutex_ there self-deadlocks.
+  EvictStaleTrackedBuffers();
+  static double last_tracked_buffer_log = 0;
+  if (compat::BenchElapsedMs() - last_tracked_buffer_log > 10000) {
+    last_tracked_buffer_log = compat::BenchElapsedMs();
+    LogTrackedBufferGrowth();
+    LogTrackedBufferStaleness();
+  }
   if(packet_sink_ && (capture_timings.pm4_us+capture_timings.textures_us>100000 || front_frame_%120==0))
     REXLOG_INFO("native Vulkan capture frame={} pm4_ms={} textures_ms={} reads={} bytes={} virtual_queries={} watch_ms={} read_ms={} hash_ms={} copy_ms={} new={} watch_dirty={} revalidated={} changed={} entries={} watch_scan_hits={} watch_scan_misses={} skipped_slot_preparations={}",front_frame_,capture_timings.pm4_us/1000,capture_timings.textures_us/1000,capture_timings.reads,capture_timings.bytes,capture_timings.queries,capture_timings.watch_us/1000,capture_timings.read_us/1000,capture_timings.hash_us/1000,capture_timings.copy_us/1000,capture_timings.new_entries,capture_timings.watch_dirty,capture_timings.revalidated,capture_timings.changed,captured_textures_.size(),capture_timings.watch_scan_hits,capture_timings.watch_scan_misses,capture_timings.texture_slots_skipped);
   if (timeline.enabled()) {

@@ -30,9 +30,9 @@ if(SR_MEMORY_TRACKING_SDK)
         message(FATAL_ERROR "Memory tracking SDK manifest verification failed")
     endif()
     set(SR_REXGPU_SOURCE_DIR "${REXSDK_DIR}" CACHE PATH "GPU sources matching the selected runtime" FORCE)
-    # Match ReXGlue's windows-base preset when adding its source tree here.
-    add_compile_options(-march=x86-64-v2)
 endif()
+# Match ReXGlue's windows-base preset.
+add_compile_options(-march=x86-64-v2)
 
 include(generated/rexglue.cmake)
 
