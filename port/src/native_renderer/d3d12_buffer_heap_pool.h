@@ -10,41 +10,20 @@
 #include <utility>
 
 namespace superman_returns::native {
-// Many small guest buffers sharing a handful of large upload-heap pages,
-// each written directly via a persistently-mapped CPU pointer - no GPU-side
-// copy, no resource state transitions (upload-heap resources must stay in
-// D3D12_RESOURCE_STATE_GENERIC_READ for their whole lifetime, which is
-// exactly what every reader of a buffer needs anyway).
-//
-// This replaces an earlier design (one placed/committed ID3D12Resource per
-// guest buffer, even when sharing a heap) that turned out not to help: on
-// this platform, GetResourceAllocationInfo's reported size for a buffer
-// resource is the same regardless of alignment hints or placement strategy
-// - measured 5-18x overhead per resource, confirmed unaffected by
-// requesting D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT.
-// The only remaining lever is fewer, larger resources: one ID3D12Resource
-// per 16MB page instead of one per buffer, with individual buffers as
-// byte-range *views* into it.
-//
-// Each page's free list (offset -> size, sorted, coalesced on Free) is
-// tried before ever growing a page's cursor or committing a new one - same
-// shape as the heap-placement free list this replaces. Free() only records
-// a range as reclaimable; the caller must not call it until a GPU fence
-// confirms nothing still references that range, same contract as every
-// other fence-gated retirement path in this renderer (Renderer::Retire,
-// RetireTexture) - reusing the bytes before that would let a new write
-// race a still-in-flight read of the old content.
+// Many small guest buffers sharing a handful of large upload-heap pages via
+// persistently-mapped CPU pointers, instead of one placed/committed
+// ID3D12Resource per buffer - GetResourceAllocationInfo measured 5-18x
+// overhead per resource regardless of alignment hints on this platform.
+// Free() only records a range as reclaimable; the caller must not call it
+// until a GPU fence confirms nothing still references that range, same
+// contract as every other fence-gated retirement path in this renderer.
 class D3D12BufferHeapPool {
  public:
   static constexpr uint64_t kPageBytes = 16u << 20;
-  static constexpr uint64_t kAlignment = 16;  // generous; no driver-level
-      // per-resource overhead to chase anymore, just keep element access
-      // naturally aligned.
+  static constexpr uint64_t kAlignment = 16;
 
-  // Identifies a suballocation so the caller can return it later via
-  // Free(). page == kNotPooled means "not from this pool" (a dedicated
-  // resource from AllocateOrDedicated's fallback path) - Free() on that
-  // is a safe no-op.
+  // page == kNotPooled means a dedicated AllocateOrDedicated() fallback
+  // resource - Free() on that is a safe no-op.
   static constexpr uint32_t kNotPooled = UINT32_MAX;
   struct Allocation {
     uint32_t page = kNotPooled;
@@ -52,13 +31,6 @@ class D3D12BufferHeapPool {
     uint64_t size = 0;
   };
 
-  // On success: out_resource is a ComPtr to whichever page's shared
-  // resource backs this allocation (safe to store a copy of - the pool
-  // keeps the page alive for the renderer's lifetime), out_cpu is a
-  // pointer directly into that page's persistently-mapped memory at the
-  // allocation's offset (write guest content here directly, no upload
-  // ring, no CopyBufferRegion), out_gpu is the matching GPU virtual
-  // address for building buffer views.
   template <typename Device>
   HRESULT Allocate(Device* device, uint64_t bytes,
                     Microsoft::WRL::ComPtr<ID3D12Resource>& out_resource,
@@ -98,12 +70,8 @@ class D3D12BufferHeapPool {
     return S_OK;
   }
 
-  // Tries the pool first; on any failure (including oversized), falls back
-  // to a dedicated upload-heap resource sized exactly to `bytes`, same
-  // mapped-CPU-pointer shape as a pool page. allocation.page stays
-  // kNotPooled for the fallback, so Free() on it is a no-op - the caller
-  // just lets the ComPtr's last reference drop once safe, same as any
-  // other uniquely-owned resource.
+  // Tries the pool first; on failure, falls back to a dedicated upload-heap
+  // resource sized exactly to `bytes`.
   template <typename Device>
   HRESULT AllocateOrDedicated(Device* device, uint64_t bytes,
                               Microsoft::WRL::ComPtr<ID3D12Resource>& out_resource,
@@ -122,9 +90,7 @@ class D3D12BufferHeapPool {
     return S_OK;
   }
 
-  // Returns a previously-allocated range to its page's free list,
-  // coalescing with adjacent free ranges. See the fence-gating contract
-  // in the class comment above.
+  // Coalesces with adjacent free ranges. See the fence-gating contract above.
   void Free(const Allocation& allocation) {
     if (allocation.page == kNotPooled || allocation.page >= pages_.size() || !allocation.size)
       return;
@@ -187,11 +153,7 @@ class D3D12BufferHeapPool {
     return S_OK;
   }
 
-  // Returns false if no free range in this page fits (caller should keep
-  // searching other pages). Only ever returns true on real success - this
-  // pool has nothing left to attempt if a mapped page already exists, so
-  // unlike the old placed-resource design there's no per-attempt HRESULT
-  // to propagate here.
+  // False if no free range in this page fits (caller keeps searching).
   bool TryPlaceInFreeList(Page& page, uint32_t page_index, uint64_t bytes,
                           Microsoft::WRL::ComPtr<ID3D12Resource>& out_resource,
                           uint8_t*& out_cpu, D3D12_GPU_VIRTUAL_ADDRESS& out_gpu,
