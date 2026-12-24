@@ -235,6 +235,13 @@ class Renderer : public NativeFrontend {
     uint64_t buffer_partial_uploads = 0;
     uint64_t gpu_wait_us = 0;
     uint64_t buffer_uploads = 0, buffer_upload_bytes = 0, invalidations = 0, invalidated_bytes = 0;
+    uint64_t buffer_watch_arm_ns = 0, buffer_watch_arm_calls = 0;
+    uint64_t evicted_textures_occupancy = 0, evicted_textures_written = 0;
+    uint64_t evicted_buffers_occupancy = 0, evicted_buffers_written = 0;
+    uint64_t evicted_tracked_buffers_written = 0;
+    uint64_t evicted_tracked_buffers_overdue_suspended = 0;
+    uint64_t tracked_buffer_evict_ns = 0, tracked_buffer_evict_calls = 0;
+    uint64_t tracked_buffer_evict_worst_ns = 0;  // max, not average
     // Per pass (index = g_current_pass): drawn / skipped, and last skip reason.
     uint64_t pass_draws[32] = {};
     uint64_t pass_skips[32] = {};
@@ -566,6 +573,8 @@ class Renderer : public NativeFrontend {
   ID3D12Device* device_ = nullptr;
   // Declared before all resource holders so heaps outlive live and retired buffers.
   D3D12BufferHeapPool buffer_heap_pool_;
+  // Fence-gated, same contract as retired_/pending_texture_retirements_.
+  std::vector<std::pair<uint64_t, D3D12BufferHeapPool::Allocation>> pending_pool_reclaims_;
   ID3D12CommandQueue* queue_ = nullptr;
   // Own direct queue (sr_native_own_queue): isolated from the presenter/Xenos.
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> own_queue_;
@@ -1231,8 +1240,15 @@ class Renderer : public NativeFrontend {
   struct BufferEntry {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_GPU_VIRTUAL_ADDRESS gpu_address = 0;
+    // Persistently-mapped; guest content is byte-swapped directly here -
+    // see ApplyBuffer. Never unmapped for the resource's lifetime.
+    uint8_t* cpu_pointer = nullptr;
     uint32_t raw_srv = 0;
     uint64_t raw_srv_fence = 0;
+    // Last submission that bound this entry into a draw - same two-phase
+    // {fence,frame} scheme as texture_use_fences_. Lets ApplyBuffer check
+    // D3DTextureCanOverwrite before reusing cpu_pointer in place.
+    uint64_t last_use_fence = 0, last_use_frame = 0;
     uint64_t resource_generation = 0;
     // Incremented after each worker-side upload, including partial writes.
     // This stamps host content, not the lifetime of a guest mesh/instance.
@@ -1240,10 +1256,17 @@ class Renderer : public NativeFrontend {
     uint32_t address = 0, size = 0;
     uint32_t decl = 0, stride = 0, index_format = 0, phase = 0;
     uint32_t reset_index = UINT32_MAX;
+    // ArmTextureWatch()'s return value, (re-)armed on every upload - same
+    // semantics as TextureEntry::watch_seq, reused here for eviction.
+    uint32_t write_watch_seq = 0;
     // Dirty tracking lives on the guest side (TrackedBuffer / BufferPlan).
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    // {} (page == kNotPooled) unless resource came from buffer_heap_pool_.
+    D3D12BufferHeapPool::Allocation pool_allocation;
   };
   std::unordered_map<uint64_t, BufferEntry> buffers_;
+  // Entries bound into a draw this frame - see BindVertexStreams,
+  // ExecDrawIndexedVertices. Cleared by EndFrameAndPresent once finalized.
+  std::vector<BufferEntry*> buffers_used_this_frame_;
   struct WorkerBufferLookupSlot {
     uint64_t key = 0;
     BufferEntry* entry = nullptr;
@@ -1253,6 +1276,24 @@ class Renderer : public NativeFrontend {
   std::optional<BufferSrvCache> buffer_srv_cache_;
   uint64_t next_buffer_generation_ = 1;
   uint64_t next_buffer_content_version_ = 1;
+  // Ground-truth eviction (see sr_native_guest_memory_eviction): occupancy
+  // (QueryRegionInfo) plus write-watch (TextureWrittenSince), each with
+  // its own resuming cursor and batch cvar.
+  void EvictFreedGuestResources();
+  uint64_t guest_check_texture_cursor_ = 0;
+  uint64_t guest_check_buffer_cursor_ = 0;
+  uint64_t guest_check_texture_written_cursor_ = 0;
+  uint64_t guest_check_buffer_written_cursor_ = 0;
+  // Same mechanism as EvictFreedGuestResources()'s write-watch sweep,
+  // for the front-thread-owned tracked_ map. Must run from OnSwap, not
+  // EndFrameAndPresent, which self-deadlocks on front_mutex_.
+  void EvictStaleTrackedBuffers();
+  bool TrackedBufferEligibleForEviction(const TrackedBuffer& t) const;
+  uint64_t guest_check_tracked_buffer_cursor_ = 0;
+  void LogGuestPhysicalHeapTotals();
+  void LogTrackedBufferGrowth();
+  void LogTrackedBufferStaleness();
+  void LogProcessMemory();
   uint32_t vertex_fetch_[224][4] = {}; // semantic -> SRV, offset, stride, XDK type
   // 64 KB guest page -> tracked buffer keys overlapping it (fast Unlock
   // invalidation, guest side).
@@ -1265,6 +1306,12 @@ class Renderer : public NativeFrontend {
   BufferEntry* ApplyBuffer(uint8_t* base, const BufferPlan& plan,
                                  uint32_t position_sample_offset = UINT32_MAX,
                                  graphics::PositionValueEvidence* position_sample = nullptr);
+  // True if entry.cpu_pointer can be overwritten without racing an
+  // in-flight GPU read (same mechanism as D3DTextureCanOverwrite).
+  bool BufferSafeToOverwrite(const BufferEntry& entry) const;
+  // Points entry at a fresh allocation, retiring the old one and copying
+  // its content forward. False (entry untouched) only on allocation failure.
+  bool ReallocateBufferInPlace(BufferEntry& entry);
   // Byte-swaps [begin, end) of the guest buffer into `dst` (host order).
   void SwapBufferRange(uint8_t* base, const BufferEntry& entry, uint32_t begin, uint32_t end,
                        uint8_t* dst);
